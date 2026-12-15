@@ -1,0 +1,20 @@
+name: GophProfile
+on: [pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race -count=1 -coverprofile=tests.out ./...
+      - run: go tool cover -func=tests.out | tail -1 | awk '{print; if ($3+0 <= 50) exit 1}'
+      - run: docker compose up -d --build
+      - run: python3 scripts/check.py
+      - if: failure()
+        run: docker compose logs --tail=40

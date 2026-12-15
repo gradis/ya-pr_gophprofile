@@ -1,0 +1,52 @@
+x-app: &app
+  build: .
+  restart: on-failure
+  environment:
+    DATABASE_URL: postgres://avatars:${DB_PASS:-devpostgres}@db:5432/avatars?sslmode=disable
+    S3_HOST: minio:9000
+    S3_USER: avatars
+    S3_PASS: ${S3_PASS:-devminio123}
+    AMQP_URL: amqp://avatars:${MQ_PASS:-devrabbit}@rabbit:5672/
+  depends_on:
+    db: {condition: service_healthy}
+    minio: {condition: service_started}
+    rabbit: {condition: service_healthy}
+services:
+  server:
+    <<: *app
+    ports: ["127.0.0.1:${PORT:-18080}:8080"]
+  worker:
+    <<: *app
+    command: ["/worker"]
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: avatars
+      POSTGRES_PASSWORD: ${DB_PASS:-devpostgres}
+    volumes: [db:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "avatars"]
+      interval: 3s
+      retries: 30
+  rabbit:
+    image: rabbitmq:4-alpine
+    hostname: rabbit
+    environment:
+      RABBITMQ_DEFAULT_USER: avatars
+      RABBITMQ_DEFAULT_PASS: ${MQ_PASS:-devrabbit}
+    volumes: [mq:/var/lib/rabbitmq]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      retries: 30
+  minio:
+    image: pgsty/minio@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: avatars
+      MINIO_ROOT_PASSWORD: ${S3_PASS:-devminio123}
+    volumes: [objects:/data]
+volumes:
+  db:
+  mq:
+  objects:
