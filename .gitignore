@@ -27,4 +27,4 @@
 .env
 
 # Compiled binary
-/app
+/app__pycache__/

@@ -1,0 +1,15 @@
+groups:
+  - name: avatars
+    rules:
+      - alert: HighErrorRate
+        expr: sum(rate(avatars_http_requests_total{code=~"5.."}[5m])) / sum(rate(avatars_http_requests_total[5m])) > 0.1
+        for: 5m
+        labels: {severity: warning}
+      - alert: HighResponseTime
+        expr: histogram_quantile(0.95, sum by (le) (rate(avatars_http_duration_seconds_bucket[5m]))) > 5
+        for: 2m
+        labels: {severity: critical}
+      - alert: APIUnavailable
+        expr: up{job="avatars"} == 0
+        for: 1m
+        labels: {severity: critical}

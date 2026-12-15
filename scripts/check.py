@@ -10,16 +10,21 @@ import zlib
 
 base = "http://127.0.0.1:" + os.getenv("PORT", "18080")
 owner = str(uuid.uuid4())
+trace_id = uuid.uuid4().hex
 
 
 def call(path, method="GET", data=None, expected=200, user=owner):
     headers = {"X-User-ID": user, "Content-Type": "multipart/form-data; boundary=avatar"}
+    if method == "POST":
+        headers["traceparent"] = f"00-{trace_id}-1234567890abcdef-01"
     req = urllib.request.Request(base + path, data=data, method=method, headers=headers)
     try:
         response = urllib.request.urlopen(req, timeout=5)
     except urllib.error.HTTPError as error:
         response = error
     with response:
+        if method == "POST":
+            assert response.headers["X-Trace-ID"] == trace_id
         body = response.read()
         assert response.status == expected, (path, response.status, body[:200])
         return body
