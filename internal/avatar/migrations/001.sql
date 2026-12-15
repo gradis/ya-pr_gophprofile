@@ -15,3 +15,4 @@ CREATE TABLE IF NOT EXISTS avatars (
 );
 CREATE INDEX IF NOT EXISTS avatar_owner ON avatars(owner,created_at DESC) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS avatar_tasks ON avatars(retry_at) WHERE status IN ('processing','deleting');
+ALTER TABLE avatars ADD COLUMN IF NOT EXISTS trace_parent text NOT NULL DEFAULT '';

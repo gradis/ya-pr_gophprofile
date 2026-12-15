@@ -17,6 +17,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 )
@@ -57,6 +58,8 @@ type app struct {
 
 func (a *app) routes() http.Handler {
 	r := chi.NewRouter()
+	r.Use(observe)
+	r.Handle("/metrics", promhttp.Handler())
 	r.Get("/", func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, "web/static/index.html") })
 	r.Get("/health", a.health)
 	r.Route("/api/v1", func(r chi.Router) {
@@ -148,7 +151,7 @@ func (a *app) upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var created time.Time
-	err = a.db.QueryRowContext(ctx, "INSERT INTO avatars(id,owner,name,mime,bytes,width,height) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING created_at", id, user, h.Filename, mime, len(data), dims.Width, dims.Height).Scan(&created)
+	err = a.db.QueryRowContext(ctx, "INSERT INTO avatars(id,owner,name,mime,bytes,width,height,trace_parent) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING created_at", id, user, h.Filename, mime, len(data), dims.Width, dims.Height, parent(ctx)).Scan(&created)
 	if err != nil {
 		fail(w, 503, "Database unavailable")
 		return
@@ -223,7 +226,7 @@ func (a *app) read(w http.ResponseWriter, r *http.Request) {
 			fail(w, 403, "Forbidden")
 			return
 		}
-		_, err = a.db.ExecContext(ctx, "UPDATE avatars SET deleted_at=now(),updated_at=now(),status='deleting',retry_at=now(),attempts=0 WHERE id=$1 AND deleted_at IS NULL", v.ID)
+		_, err = a.db.ExecContext(ctx, "UPDATE avatars SET deleted_at=now(),updated_at=now(),status='deleting',retry_at=now(),attempts=0,trace_parent=$2 WHERE id=$1 AND deleted_at IS NULL", v.ID, parent(ctx))
 		if err != nil {
 			fail(w, 503, "Database unavailable")
 			return

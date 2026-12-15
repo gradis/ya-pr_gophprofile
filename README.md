@@ -36,3 +36,20 @@ go vet ./...
 go test -race -count=1 -coverprofile=tests.out ./...
 go tool cover -func=tests.out
 ```
+
+## Спринт 12. Наблюдаемость
+
+```sh
+docker compose -f compose.yaml -f compose.monitor.yaml up -d --build
+curl -fsS --retry 30 --retry-all-errors --retry-delay 2 http://127.0.0.1:13100/ready
+python3 scripts/observe.py
+docker compose -f compose.yaml -f compose.monitor.yaml down
+```
+
+Скрипт загружает тестовое изображение, проверяет API, сопоставляет след в Jaeger с логами API и воркера в Loki, проверяет счётчик загрузок, правила и дашборд.
+
+- Grafana на http://localhost:13000/d/gophprofile, локальный вход admin и devgrafana (переменная GF_PASSWORD). Десять панелей показывают интенсивность и ошибки HTTP, задержку p95, загрузки, хранение оригиналов, очередь, БД, ресурсы и потери логов.
+- Prometheus на http://localhost:19090 опрашивает /metrics каждые 5 секунд. В метках используются шаблоны маршрутов без идентификаторов пользователей.
+- Jaeger на http://localhost:16686 принимает OTLP через OTEL_EXPORTER_OTLP_ENDPOINT. X-Trace-ID ответа соответствует цепочке HTTP, SQL, S3, публикации и обработки сообщения. Контекст W3C хранится в PostgreSQL вместе с заданием и передаётся в заголовке AMQP.
+- В Grafana Explore выберите Loki и запрос `{service=~"avatar-.+"} | json | level="ERROR"`. JSON выводится через slog в stdout и асинхронно копируется в LOKI_URL. При недоступности Loki возможна потеря копий. Уровень задаётся LOG_LEVEL.
+- Alertmanager на http://localhost:19093 принимает локальные предупреждения о недоступности API, более 10% ошибок 5xx и p95 выше 5 секунд. Внешняя отправка не настроена.

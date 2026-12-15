@@ -7,9 +7,11 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"github.com/XSAM/otelsql"
+	"go.opentelemetry.io/otel/trace"
 	"image"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"time"
@@ -28,14 +30,23 @@ const bucket = "avatars"
 type objects struct{ client *minio.Client }
 
 func (o objects) check(ctx context.Context) bool {
+	ctx, span := begin(ctx, "s3.check", trace.SpanKindClient)
+	defer span.End()
+
 	ok, err := o.client.BucketExists(ctx, bucket)
 	return ok && err == nil
 }
 func (o objects) put(ctx context.Context, key string, b []byte, mime string) error {
+	ctx, span := begin(ctx, "s3.put", trace.SpanKindClient)
+	defer span.End()
+
 	_, err := o.client.PutObject(ctx, bucket, key, bytes.NewReader(b), int64(len(b)), minio.PutObjectOptions{ContentType: mime})
 	return err
 }
 func (o objects) get(ctx context.Context, key string) ([]byte, error) {
+	ctx, span := begin(ctx, "s3.get", trace.SpanKindClient)
+	defer span.End()
+
 	f, err := o.client.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
 	if err != nil {
 		return nil, err
@@ -44,13 +55,23 @@ func (o objects) get(ctx context.Context, key string) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(f, limit+1))
 }
 func (o objects) remove(ctx context.Context, key string) error {
+	ctx, span := begin(ctx, "s3.remove", trace.SpanKindClient)
+	defer span.End()
+
 	return o.client.RemoveObject(ctx, bucket, key, minio.RemoveObjectOptions{})
 }
 
 // Run connects to the configured PostgreSQL, S3 and RabbitMQ services.
 // A worker consumes jobs while the API process dispatches pending work.
 func Run(worker bool) error {
-	db, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
+	life, stop := context.WithCancel(context.Background())
+	defer stop()
+	shutdown, err := telemetry(life, worker)
+	if err != nil {
+		return err
+	}
+	defer shutdown()
+	db, err := otelsql.Open("pgx", os.Getenv("DATABASE_URL"))
 	if err != nil {
 		return err
 	}
@@ -111,9 +132,16 @@ func Run(worker bool) error {
 			return err
 		}
 		for job := range jobs {
-			if err = a.process(ctx, string(job.Body)); err != nil {
-				log.Print(err)
+			tp, _ := job.Headers["traceparent"].(string)
+			jobCtx, span := begin(resume(ctx, tp), "avatars consume", trace.SpanKindConsumer)
+			logger := slog.With("trace_id", span.SpanContext().TraceID().String(), "message_id", job.MessageId)
+			if err = a.process(jobCtx, string(job.Body)); err != nil {
+				span.RecordError(err)
+				logger.Error("processing failed", "error", err)
+			} else {
+				logger.Info("job processed")
 			}
+			span.End()
 			// The database retains unfinished jobs until the next retry.
 			if err = job.Ack(false); err != nil {
 				return err
@@ -128,6 +156,7 @@ func Run(worker bool) error {
 	go func() {
 		ticker := time.NewTicker(400 * time.Millisecond)
 		defer ticker.Stop()
+		var collected time.Time
 		for {
 			select {
 			case <-ctx.Done():
@@ -137,10 +166,21 @@ func Run(worker bool) error {
 					srv.Close()
 					return
 				}
+				if time.Since(collected) > 5*time.Second {
+					collected = time.Now()
+					connections.Set(float64(db.Stats().OpenConnections))
+					if q, err := ch.QueueInspect(bucket); err == nil {
+						depth.Set(float64(q.Messages))
+					}
+					var sum float64
+					if db.QueryRowContext(ctx, "SELECT COALESCE(SUM(bytes),0) FROM avatars WHERE deleted_at IS NULL").Scan(&sum) == nil {
+						storageBytes.Set(sum)
+					}
+				}
 				for range 20 {
 					if err := a.dispatch(ctx, ch); err != nil {
 						if !errors.Is(err, sql.ErrNoRows) {
-							log.Print(err)
+							slog.Error("dispatch failed", "error", err)
 						}
 						break
 					}
@@ -155,16 +195,18 @@ func Run(worker bool) error {
 func (a *app) dispatch(ctx context.Context, ch *amqp.Channel) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	var id, status string
+	var id, status, tp string
 	var attempts int
 	err := a.db.QueryRowContext(ctx, `UPDATE avatars SET attempts=attempts+1,
  retry_at=now()+make_interval(secs=>least(300,power(2,least(attempts+2,9))::int))
  WHERE id=(SELECT id FROM avatars WHERE status IN ('processing','deleting') AND retry_at<=now()
- ORDER BY retry_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,status,attempts`).Scan(&id, &status, &attempts)
+ ORDER BY retry_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,status,attempts,trace_parent`).Scan(&id, &status, &attempts, &tp)
 	if err != nil {
 		return err
 	}
-	msg := amqp.Publishing{MessageId: fmt.Sprintf("%s:%s:%d", id, status, attempts), Type: status, Body: []byte(id), DeliveryMode: amqp.Persistent}
+	ctx, span := begin(resume(ctx, tp), "avatars publish", trace.SpanKindProducer)
+	defer span.End()
+	msg := amqp.Publishing{Headers: amqp.Table{"traceparent": parent(ctx)}, MessageId: fmt.Sprintf("%s:%s:%d", id, status, attempts), Type: status, Body: []byte(id), DeliveryMode: amqp.Persistent}
 	ack, err := ch.PublishWithDeferredConfirmWithContext(ctx, bucket, "work", false, false, msg)
 	if err != nil {
 		return err

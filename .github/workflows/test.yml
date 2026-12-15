@@ -14,7 +14,8 @@ jobs:
       - run: go vet ./...
       - run: go test -race -count=1 -coverprofile=tests.out ./...
       - run: go tool cover -func=tests.out | tail -1 | awk '{print; if ($3+0 <= 50) exit 1}'
-      - run: docker compose up -d --build
-      - run: python3 scripts/check.py
+      - run: docker compose -f compose.yaml -f compose.monitor.yaml up -d --build
+      - run: curl -fsS --retry 30 --retry-all-errors --retry-delay 2 http://127.0.0.1:13100/ready
+      - run: python3 scripts/observe.py
       - if: failure()
-        run: docker compose logs --tail=40
+        run: docker compose -f compose.yaml -f compose.monitor.yaml logs --tail=40
