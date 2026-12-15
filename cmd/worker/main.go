@@ -1,15 +1,9 @@
+// Command worker starts the GophProfile worker.
 package main
 
 import (
-	"fmt"
+	"github.com/gradis/ya-pr_gophprofile/internal/avatar"
 	"log"
-	"time"
 )
 
-func main() {
-	log.Println("Starting worker...")
-	for {
-		fmt.Println("Worker is running...")
-		time.Sleep(10 * time.Second)
-	}
-}
+func main() { log.Fatal(avatar.Run(true)) }
