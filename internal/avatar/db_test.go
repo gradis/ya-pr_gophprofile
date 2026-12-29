@@ -11,7 +11,7 @@ import (
 
 type stubDB struct {
 	row          []any
-	err          error
+	err, execErr error
 	args, update []any
 }
 type resultRows struct {
@@ -60,7 +60,7 @@ func (d *stubDB) Query(_ context.Context, _ string, args ...any) (pgx.Rows, erro
 
 func (d *stubDB) Exec(_ context.Context, _ string, args ...any) (pgconn.CommandTag, error) {
 	d.update = args
-	return pgconn.NewCommandTag("UPDATE 1"), d.err
+	return pgconn.NewCommandTag("UPDATE 1"), d.execErr
 }
 
 func setup(t *testing.T) (*app, *stubDB) {

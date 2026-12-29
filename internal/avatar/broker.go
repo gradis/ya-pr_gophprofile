@@ -30,11 +30,21 @@ func (s *Service) dial(ctx context.Context) (*amqp.Connection, error) {
 }
 
 func (s *Service) probe(ctx context.Context) error {
-	c, err := s.dial(ctx)
+	return probeBroker(s.dial(ctx))
+}
+
+type probeConnection interface {
+	CloseDeadline(time.Time) error
+}
+
+func probeBroker(c probeConnection, err error) error {
 	if err != nil {
 		return fmt.Errorf("AMQP probe: %w", err)
 	}
-	return c.CloseDeadline(time.Now().Add(300 * time.Millisecond))
+	if err = c.CloseDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
+		slog.Warn("close AMQP probe", "error", err)
+	}
+	return nil
 }
 
 type session func(context.Context, *amqp.Channel) error
@@ -127,17 +137,31 @@ func (s *Service) publish(ctx context.Context, ch *amqp.Channel) error {
 			}
 			return errors.New("publisher closed")
 		case <-ticker.C:
-			for range 20 {
-				err := s.dispatch(ctx, channelPublisher{ch})
-				if errors.Is(err, pgx.ErrNoRows) {
-					break
-				}
-				if err != nil {
-					return err
-				}
+			if err := s.dispatchBatch(ctx, channelPublisher{ch}); err != nil {
+				return err
 			}
 		}
 	}
+}
+
+// Only delivery errors invalidate the AMQP session. Retry database failures
+// on the next tick without rebuilding the channel and its topology.
+func (a *app) dispatchBatch(ctx context.Context, p publisher) error {
+	for range 20 {
+		err := a.dispatch(ctx, p)
+		switch {
+		case err == nil:
+			continue
+		case errors.Is(err, errPublish):
+			return err
+		case errors.Is(err, pgx.ErrNoRows), ctx.Err() != nil:
+			return nil
+		default:
+			slog.Error("dispatch database operation", "error", err)
+			return nil
+		}
+	}
+	return nil
 }
 
 func (s *Service) Server(ctx context.Context) error {

@@ -63,11 +63,11 @@ assert call(user_path).startswith(b"<svg")
 print("GophProfile integration OK", meta["id"])
 
 # A valid PNG header passes DecodeConfig. Damage the IDAT stream so only
-# the worker sees the failure, then verify retries stop at the configured cap.
+# the worker sees the failure, then verify the worker rejects it without a retry cycle.
 pos = data.index(b"IDAT") + 4
 broken = data[:pos] + bytes([data[pos] ^ 1]) + data[pos + 1:]
 bad_url = json.loads(call("/api/v1/avatars", "POST", broken, 201))["url"]
-for _ in range(75):
+for _ in range(20):
     bad = json.loads(call(bad_url + "/metadata"))
     if bad["status"] == "failed":
         break
@@ -76,4 +76,4 @@ else:
     raise RuntimeError(bad)
 assert bad["thumbnails"] == []
 call(bad_url, "DELETE", expected=204)
-print("GophProfile retry limit OK", bad["id"])
+print("GophProfile invalid image rejected", bad["id"])

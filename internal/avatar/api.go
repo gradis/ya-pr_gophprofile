@@ -115,6 +115,9 @@ func problem(w http.ResponseWriter, op string, err error) {
 	var dbErr *pgconn.PgError
 	code := 503
 	switch {
+	case errors.Is(err, context.Canceled):
+		fail(w, http.StatusRequestTimeout, http.StatusText(http.StatusRequestTimeout))
+		return
 	case errors.Is(err, pgx.ErrNoRows), errors.As(err, &obj) && obj.Code == "NoSuchKey":
 		fail(w, 404, "Avatar not found")
 		return
