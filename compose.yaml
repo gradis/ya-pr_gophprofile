@@ -1,15 +1,16 @@
 x-app: &app
   build: .
   restart: on-failure
+  stop_grace_period: 50s
   environment:
-    DATABASE_URL: postgres://avatars:${DB_PASS:-devpostgres}@db:5432/avatars?sslmode=disable
+    DATABASE_URL: postgres://avatars:${DB_PASS:?Set DB_PASS in .env}@db:5432/avatars?sslmode=disable
     S3_HOST: minio:9000
     S3_USER: avatars
-    S3_PASS: ${S3_PASS:-devminio123}
-    AMQP_URL: amqp://avatars:${MQ_PASS:-devrabbit}@rabbit:5672/
+    S3_PASS: ${S3_PASS:?Set S3_PASS in .env}
+    AMQP_URL: amqp://avatars:${MQ_PASS:?Set MQ_PASS in .env}@rabbit:5672/
   depends_on:
     db: {condition: service_healthy}
-    minio: {condition: service_started}
+    minio: {condition: service_healthy}
     rabbit: {condition: service_healthy}
 services:
   server:
@@ -22,7 +23,7 @@ services:
     image: postgres:17-alpine
     environment:
       POSTGRES_USER: avatars
-      POSTGRES_PASSWORD: ${DB_PASS:-devpostgres}
+      POSTGRES_PASSWORD: ${DB_PASS:?Set DB_PASS in .env}
     volumes: [db:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "avatars"]
@@ -33,7 +34,7 @@ services:
     hostname: rabbit
     environment:
       RABBITMQ_DEFAULT_USER: avatars
-      RABBITMQ_DEFAULT_PASS: ${MQ_PASS:-devrabbit}
+      RABBITMQ_DEFAULT_PASS: ${MQ_PASS:?Set MQ_PASS in .env}
     volumes: [mq:/var/lib/rabbitmq]
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
@@ -44,8 +45,13 @@ services:
     command: server /data
     environment:
       MINIO_ROOT_USER: avatars
-      MINIO_ROOT_PASSWORD: ${S3_PASS:-devminio123}
+      MINIO_ROOT_PASSWORD: ${S3_PASS:?Set S3_PASS in .env}
     volumes: [objects:/data]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/minio/health/ready"]
+      interval: 3s
+      timeout: 2s
+      retries: 30
 volumes:
   db:
   mq:

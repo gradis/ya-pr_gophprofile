@@ -6,6 +6,5 @@ COPY . .
 RUN CGO_ENABLED=0 go build -o /bin/ ./cmd/...
 FROM alpine:3.23
 COPY --from=build /bin/server /bin/worker /
-COPY web /web
 USER 65532
 CMD ["/server"]

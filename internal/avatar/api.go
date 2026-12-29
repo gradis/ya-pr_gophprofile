@@ -4,19 +4,26 @@ package avatar
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"image"
 	"image/jpeg"
 	_ "image/png"
 	"io"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"regexp"
+	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/gradis/ya-pr_gophprofile/web"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/minio/minio-go/v7"
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 )
@@ -24,7 +31,27 @@ import (
 const limit = 10 << 20
 
 var ownerRE = regexp.MustCompile("^[a-zA-Z0-9@._+-]{1,255}$")
-var sizes = []string{"100x100", "300x300"}
+var sizes = []struct {
+	name string
+	side int
+}{{"100x100", 100}, {"300x300", 300}}
+
+type status string
+
+const (
+	processing status = "processing"
+	completed  status = "completed"
+	deleting   status = "deleting"
+	deleted    status = "deleted"
+	failed     status = "failed"
+)
+
+type database interface {
+	Ping(context.Context) error
+	QueryRow(context.Context, string, ...any) pgx.Row
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
 
 type dimensions struct {
 	Width  int `json:"width"`
@@ -37,7 +64,7 @@ type record struct {
 	MIME       string              `json:"mime_type"`
 	Size       int                 `json:"size"`
 	Dimensions dimensions          `json:"dimensions"`
-	Status     string              `json:"status"`
+	Status     status              `json:"status"`
 	Created    time.Time           `json:"created_at"`
 	Updated    time.Time           `json:"updated_at"`
 	URL        string              `json:"url"`
@@ -47,59 +74,94 @@ type storage interface {
 	put(context.Context, string, []byte, string) error
 	get(context.Context, string) ([]byte, error)
 	remove(context.Context, string) error
-	check(context.Context) bool
+	check(context.Context) error
 }
 type app struct {
-	db       *sql.DB
+	db       database
 	files    storage
-	brokerOK func() bool
+	brokerOK func(context.Context) error
 }
 
 func (a *app) routes() http.Handler {
 	r := chi.NewRouter()
-	r.Get("/", func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, "web/static/index.html") })
+	r.Get("/", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(web.Index))
+	})
 	r.Get("/health", a.health)
 	r.Route("/api/v1", func(r chi.Router) {
 		r.Post("/avatars", a.upload)
-		r.Get("/avatars/{id}/metadata", a.read)
-		r.Get("/users/{user}/avatars", a.read)
+		r.Get("/avatars/{id}/metadata", a.read(metadata))
+		r.Get("/users/{user}/avatars", a.read(gallery))
 		for _, path := range []string{"/avatars/{id}", "/users/{user}/avatar"} {
-			r.Get(path, a.read)
-			r.Delete(path, a.read)
+			r.Get(path, a.read(picture))
+			r.Delete(path, a.read(removeAvatar))
 		}
 	})
 	return r
 }
+
 func reply(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }
+
 func fail(w http.ResponseWriter, code int, msg string) {
 	reply(w, code, map[string]string{"error": msg})
 }
+
+func problem(w http.ResponseWriter, op string, err error) {
+	var obj minio.ErrorResponse
+	var dbErr *pgconn.PgError
+	code := 503
+	switch {
+	case errors.Is(err, pgx.ErrNoRows), errors.As(err, &obj) && obj.Code == "NoSuchKey":
+		fail(w, 404, "Avatar not found")
+		return
+	case errors.Is(err, context.DeadlineExceeded):
+		code = 504
+	case errors.Is(err, errOversize), errors.As(err, &dbErr):
+		code = 500
+	}
+	slog.Error(op, "error", err)
+	fail(w, code, http.StatusText(code))
+}
+
 func (a *app) health(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-	defer cancel()
-	checks := map[string]bool{"postgres": a.db.PingContext(ctx) == nil, "s3": a.files.check(ctx), "rabbitmq": a.brokerOK()}
+	type result struct {
+		name string
+		err  error
+	}
+	probes := map[string]func(context.Context) error{"postgres": a.db.Ping, "s3": a.files.check, "rabbitmq": a.brokerOK}
+	results := make(chan result, len(probes))
+	for name, probe := range probes {
+		go func() {
+			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			defer cancel()
+			results <- result{name, probe(ctx)}
+		}()
+	}
+	checks := map[string]bool{}
 	code := 200
-	for _, ok := range checks {
-		if !ok {
+	for range probes {
+		v := <-results
+		checks[v.name] = v.err == nil
+		if v.err != nil {
 			code = 503
+			slog.Error("health probe", "component", v.name, "error", v.err)
 		}
 	}
 	reply(w, code, checks)
 }
+
 func parse(data []byte) (dimensions, string, error) {
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 16384 || cfg.Height > 16384 || cfg.Width*cfg.Height > 16000000 {
 		return dimensions{}, "", errors.New("invalid dimensions")
 	}
-	if _, _, err = image.Decode(bytes.NewReader(data)); err != nil {
-		return dimensions{}, "", err
-	}
 	return dimensions{cfg.Width, cfg.Height}, "image/" + format, nil
 }
+
 func thumb(src image.Image, n int) ([]byte, error) {
 	b := src.Bounds()
 	side := min(b.Dx(), b.Dy())
@@ -110,6 +172,7 @@ func thumb(src image.Image, n int) ([]byte, error) {
 	err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 88})
 	return buf.Bytes(), err
 }
+
 func (a *app) upload(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := r.Header.Get("X-User-ID")
@@ -122,7 +185,7 @@ func (a *app) upload(w http.ResponseWriter, r *http.Request) {
 	var large *http.MaxBytesError
 	if errors.As(err, &large) || err == nil && h.Size > limit {
 		if f != nil {
-			f.Close()
+			_ = f.Close()
 		}
 		reply(w, 413, map[string]any{"error": "File too large", "max_size": limit})
 		return
@@ -131,7 +194,7 @@ func (a *app) upload(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "Missing file")
 		return
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	data, err := io.ReadAll(f)
 	if err != nil {
 		fail(w, 400, "Unreadable file")
@@ -143,20 +206,29 @@ func (a *app) upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := uuid.NewString()
-	if a.files.put(ctx, id, data, mime) != nil {
-		fail(w, 503, "Storage unavailable")
+	if !utf8.ValidString(h.Filename) || utf8.RuneCountInString(h.Filename) > 255 {
+		fail(w, 400, "Invalid filename")
+		return
+	}
+	if err := a.files.put(ctx, id, data, mime); err != nil {
+		problem(w, "upload "+id, err)
 		return
 	}
 	var created time.Time
-	err = a.db.QueryRowContext(ctx, "INSERT INTO avatars(id,owner,name,mime,bytes,width,height) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING created_at", id, user, h.Filename, mime, len(data), dims.Width, dims.Height).Scan(&created)
+	err = a.db.QueryRow(ctx, "INSERT INTO avatars(id,owner,name,mime,bytes,width,height) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING created_at", id, user, h.Filename, mime, len(data), dims.Width, dims.Height).Scan(&created)
 	if err != nil {
-		fail(w, 503, "Database unavailable")
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if e := a.files.remove(cleanup, id); e != nil {
+			slog.Error("cleanup upload", "id", id, "error", e)
+		}
+		problem(w, "insert "+id, err)
 		return
 	}
-	reply(w, 201, record{ID: id, User: user, Name: h.Filename, MIME: mime, Size: len(data), Dimensions: dims, Status: "processing", Created: created, Updated: created, URL: "/api/v1/avatars/" + id})
+	reply(w, 201, record{ID: id, User: user, Name: h.Filename, MIME: mime, Size: len(data), Dimensions: dims, Status: processing, Thumbs: []map[string]string{}, Created: created, Updated: created, URL: "/api/v1/avatars/" + id})
 }
 
-func (a *app) find(ctx context.Context, id, user string, list bool) ([]record, error) {
+func (a *app) find(ctx context.Context, id, user string, count, offset int) ([]record, error) {
 	q := "SELECT id,owner,name,mime,bytes,width,height,status,created_at,updated_at FROM avatars WHERE deleted_at IS NULL AND "
 	arg := user
 	if id != "" {
@@ -165,11 +237,8 @@ func (a *app) find(ctx context.Context, id, user string, list bool) ([]record, e
 	} else {
 		q += "owner=$1"
 	}
-	q += " ORDER BY created_at DESC"
-	if !list {
-		q += " LIMIT 1"
-	}
-	rows, err := a.db.QueryContext(ctx, q, arg)
+	q += " ORDER BY created_at DESC,id DESC LIMIT $2 OFFSET $3"
+	rows, err := a.db.Query(ctx, q, arg, count, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -181,80 +250,114 @@ func (a *app) find(ctx context.Context, id, user string, list bool) ([]record, e
 			return nil, err
 		}
 		v.URL = "/api/v1/avatars/" + v.ID
-		if v.Status == "completed" {
+		v.Thumbs = []map[string]string{}
+		if v.Status == completed {
 			for _, sz := range sizes {
-				v.Thumbs = append(v.Thumbs, map[string]string{"size": sz, "url": v.URL + "?size=" + sz})
+				v.Thumbs = append(v.Thumbs, map[string]string{"size": sz.name, "url": v.URL + "?size=" + sz.name})
 			}
 		}
 		items = append(items, v)
 	}
 	return items, rows.Err()
 }
-func (a *app) read(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	id, user := chi.URLParam(r, "id"), chi.URLParam(r, "user")
-	if id != "" && uuid.Validate(id) != nil || user != "" && !ownerRE.MatchString(user) {
-		fail(w, 400, "Invalid identifier")
-		return
-	}
-	pattern := chi.RouteContext(ctx).RoutePattern()
-	list := pattern == "/api/v1/users/{user}/avatars"
-	items, err := a.find(ctx, id, user, list)
-	if err != nil {
-		fail(w, 503, "Database unavailable")
-		return
-	}
-	if list {
-		reply(w, 200, items)
-		return
-	}
-	if len(items) == 0 {
-		if user != "" && r.Method == "GET" {
-			w.Header().Set("Content-Type", "image/svg+xml")
-			io.WriteString(w, `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100" fill="#abc"/><circle cx="50" cy="33" r="20" fill="white"/><ellipse cx="50" cy="100" rx="40" ry="40" fill="white"/></svg>`)
+
+type operation int
+
+const (
+	picture operation = iota
+	metadata
+	gallery
+	removeAvatar
+)
+
+func (a *app) read(mode operation) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		id, user := chi.URLParam(r, "id"), chi.URLParam(r, "user")
+		user, err := url.PathUnescape(user)
+		if err != nil || id != "" && uuid.Validate(id) != nil || user != "" && !ownerRE.MatchString(user) {
+			fail(w, 400, "Invalid identifier")
 			return
 		}
-		fail(w, 404, "Avatar not found")
-		return
-	}
-	v := items[0]
-	if r.Method == "DELETE" {
-		if r.Header.Get("X-User-ID") != v.User {
-			fail(w, 403, "Forbidden")
-			return
+		count, offset := 1, 0
+		if mode == gallery {
+			count = 25
+			for key, dst := range map[string]*int{"limit": &count, "offset": &offset} {
+				if raw := r.URL.Query().Get(key); raw != "" {
+					n, e := strconv.ParseInt(raw, 10, 32)
+					if e != nil || n < 0 || key == "limit" && (n < 1 || n > 100) {
+						fail(w, 400, "Invalid page")
+						return
+					}
+					*dst = int(n)
+				}
+			}
 		}
-		_, err = a.db.ExecContext(ctx, "UPDATE avatars SET deleted_at=now(),updated_at=now(),status='deleting',retry_at=now(),attempts=0 WHERE id=$1 AND deleted_at IS NULL", v.ID)
+		items, err := a.find(ctx, id, user, count, offset)
 		if err != nil {
-			fail(w, 503, "Database unavailable")
+			problem(w, "find avatar", err)
 			return
 		}
-		w.WriteHeader(204)
-		return
-	}
-	if pattern == "/api/v1/avatars/{id}/metadata" {
-		reply(w, 200, v)
-		return
-	}
-	key := v.ID
-	switch sz := r.URL.Query().Get("size"); sz {
-	case "", "original":
-	case "100x100", "300x300":
-		if v.Status != "completed" {
-			fail(w, 404, "Thumbnail unavailable")
+		if mode == gallery {
+			reply(w, 200, items)
 			return
 		}
-		key += "/" + sz
-		v.MIME = "image/jpeg"
-	default:
-		fail(w, 400, "Invalid size")
-		return
+		if len(items) == 0 {
+			if user != "" && mode == picture {
+				w.Header().Set("Content-Type", "image/svg+xml")
+				_, _ = io.WriteString(w, `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100" fill="#abc"/><circle cx="50" cy="33" r="20" fill="white"/><ellipse cx="50" cy="100" rx="40" ry="40" fill="white"/></svg>`)
+				return
+			}
+			fail(w, 404, "Avatar not found")
+			return
+		}
+		v := items[0]
+		if mode == removeAvatar {
+			if r.Header.Get("X-User-ID") != v.User {
+				fail(w, 403, "Forbidden")
+				return
+			}
+			_, err = a.db.Exec(ctx, "UPDATE avatars SET deleted_at=now(),updated_at=now(),status='deleting',retry_at=coalesce(working_until,now()),attempts=0,token=NULL WHERE id=$1 AND deleted_at IS NULL", v.ID)
+			if err != nil {
+				problem(w, "delete "+v.ID, err)
+				return
+			}
+			w.WriteHeader(204)
+			return
+		}
+		if mode == metadata {
+			reply(w, 200, v)
+			return
+		}
+		key := v.ID
+		if sz := r.URL.Query().Get("size"); sz != "" && sz != "original" {
+			valid := false
+			for _, size := range sizes {
+				if size.name == sz {
+					valid = true
+					break
+				}
+			}
+			if !valid {
+				fail(w, 400, "Invalid size")
+				return
+			}
+			if v.Status != completed {
+				fail(w, 404, "Thumbnail unavailable")
+				return
+			}
+			key += "/" + sz
+			v.MIME = "image/jpeg"
+		}
+		data, err := a.files.get(ctx, key)
+		if err != nil {
+			problem(w, "get "+key, err)
+			return
+		}
+		w.Header().Set("Content-Type", v.MIME)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if _, err := w.Write(data); err != nil {
+			slog.Warn("write avatar", "error", err)
+		}
 	}
-	data, err := a.files.get(ctx, key)
-	if err != nil {
-		fail(w, 503, "Storage unavailable")
-		return
-	}
-	w.Header().Set("Content-Type", v.MIME)
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Write(data)
 }

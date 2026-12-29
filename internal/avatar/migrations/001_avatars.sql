@@ -1,3 +1,4 @@
+-- +goose Up
 CREATE TABLE IF NOT EXISTS avatars (
  id uuid PRIMARY KEY,
  owner varchar(255) NOT NULL,

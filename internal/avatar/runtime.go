@@ -3,225 +3,172 @@ package avatar
 import (
 	"bytes"
 	"context"
-	"database/sql"
-	_ "embed"
+	"embed"
 	"errors"
 	"fmt"
-	"image"
 	"io"
-	"log"
-	"net/http"
+	"io/fs"
+	"net"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/lock"
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
-//go:embed migrations/001.sql
-var schema string
+//go:embed migrations/*.sql
+var migrations embed.FS
 
-const bucket = "avatars"
-
-type objects struct{ client *minio.Client }
-
-func (o objects) check(ctx context.Context) bool {
-	ok, err := o.client.BucketExists(ctx, bucket)
-	return ok && err == nil
-}
-func (o objects) put(ctx context.Context, key string, b []byte, mime string) error {
-	_, err := o.client.PutObject(ctx, bucket, key, bytes.NewReader(b), int64(len(b)), minio.PutObjectOptions{ContentType: mime})
-	return err
-}
-func (o objects) get(ctx context.Context, key string) ([]byte, error) {
-	f, err := o.client.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return io.ReadAll(io.LimitReader(f, limit+1))
-}
-func (o objects) remove(ctx context.Context, key string) error {
-	return o.client.RemoveObject(ctx, bucket, key, minio.RemoveObjectOptions{})
+type Config struct {
+	Database, AMQP, Host, User, Password, Bucket, Addr string
+	TLS                                                bool
 }
 
-// Run connects to the configured PostgreSQL, S3 and RabbitMQ services.
-// A worker consumes jobs while the API process dispatches pending work.
-func Run(worker bool) error {
-	db, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-	db.SetMaxOpenConns(16)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err = tx.Exec("SELECT pg_advisory_xact_lock(457311)"); err != nil {
-		return err
-	}
-	if _, err = tx.Exec(schema); err != nil {
-		return err
-	}
-	if err = tx.Commit(); err != nil {
-		return err
-	}
-	s, err := minio.New(os.Getenv("S3_HOST"), &minio.Options{Creds: credentials.NewStaticV4(os.Getenv("S3_USER"), os.Getenv("S3_PASS"), ""), Secure: os.Getenv("S3_TLS") == "true"})
-	if err != nil {
-		return err
-	}
-	store := objects{s}
-	if !store.check(ctx) {
-		if err = s.MakeBucket(ctx, bucket, minio.MakeBucketOptions{}); err != nil && !store.check(ctx) {
-			return err
+func LoadConfig() (Config, error) {
+	c := Config{Bucket: "avatars", Addr: ":8080"}
+	for name, dst := range map[string]*string{"DATABASE_URL": &c.Database, "AMQP_URL": &c.AMQP, "S3_HOST": &c.Host, "S3_USER": &c.User, "S3_PASS": &c.Password, "S3_BUCKET": &c.Bucket, "HTTP_ADDR": &c.Addr} {
+		v, ok := os.LookupEnv(name)
+		if !ok && *dst != "" {
+			continue
 		}
-	}
-	conn, err := amqp.Dial(os.Getenv("AMQP_URL"))
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	ch, err := conn.Channel()
-	if err != nil {
-		return err
-	}
-	defer ch.Close()
-	if err = ch.ExchangeDeclare(bucket, "direct", true, false, false, false, nil); err != nil {
-		return err
-	}
-	if _, err = ch.QueueDeclare(bucket, true, false, false, false, nil); err != nil {
-		return err
-	}
-	if err = ch.QueueBind(bucket, "work", bucket, false, nil); err != nil {
-		return err
-	}
-	a := app{db, store, func() bool { return !conn.IsClosed() && !ch.IsClosed() }}
-	if worker {
-		if err = ch.Qos(1, 0, false); err != nil {
-			return err
+		if strings.TrimSpace(v) == "" {
+			return c, fmt.Errorf("%s is required", name)
 		}
-		jobs, err := ch.Consume(bucket, "", false, false, false, false, nil)
+		*dst = v
+	}
+	if v, ok := os.LookupEnv("S3_TLS"); ok {
+		b, err := strconv.ParseBool(v)
 		if err != nil {
-			return err
+			return c, fmt.Errorf("S3_TLS: %w", err)
 		}
-		for job := range jobs {
-			if err = a.process(ctx, string(job.Body)); err != nil {
-				log.Print(err)
-			}
-			// The database retains unfinished jobs until the next retry.
-			if err = job.Ack(false); err != nil {
-				return err
-			}
-		}
-		return errors.New("delivery channel closed")
+		c.TLS = b
 	}
-	if err = ch.Confirm(false); err != nil {
-		return err
+	if _, err := amqp.ParseURI(c.AMQP); err != nil {
+		return c, errors.New("invalid AMQP_URL")
 	}
-	srv := http.Server{Addr: ":8080", Handler: a.routes(), ReadTimeout: 30 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 60 * time.Second}
-	go func() {
-		ticker := time.NewTicker(400 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if !a.brokerOK() {
-					srv.Close()
-					return
-				}
-				for range 20 {
-					if err := a.dispatch(ctx, ch); err != nil {
-						if !errors.Is(err, sql.ErrNoRows) {
-							log.Print(err)
-						}
-						break
-					}
-				}
-			}
-		}
-	}()
-	return srv.ListenAndServe()
+	if _, err := net.ResolveTCPAddr("tcp", c.Addr); err != nil {
+		return c, fmt.Errorf("HTTP_ADDR: %w", err)
+	}
+	return c, nil
 }
 
-// Claim one due row. Expiring leases cover broker failures and worker crashes.
-func (a *app) dispatch(ctx context.Context, ch *amqp.Channel) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	var id, status string
-	var attempts int
-	err := a.db.QueryRowContext(ctx, `UPDATE avatars SET attempts=attempts+1,
- retry_at=now()+make_interval(secs=>least(300,power(2,least(attempts+2,9))::int))
- WHERE id=(SELECT id FROM avatars WHERE status IN ('processing','deleting') AND retry_at<=now()
- ORDER BY retry_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,status,attempts`).Scan(&id, &status, &attempts)
+type objects struct {
+	client *minio.Client
+	bucket string
+}
+
+var errOversize = errors.New("object exceeds size limit")
+
+func (o objects) check(ctx context.Context) error {
+	ok, err := o.client.BucketExists(ctx, o.bucket)
 	if err != nil {
-		return err
-	}
-	msg := amqp.Publishing{MessageId: fmt.Sprintf("%s:%s:%d", id, status, attempts), Type: status, Body: []byte(id), DeliveryMode: amqp.Persistent}
-	ack, err := ch.PublishWithDeferredConfirmWithContext(ctx, bucket, "work", false, false, msg)
-	if err != nil {
-		return err
-	}
-	ok, err := ack.WaitContext(ctx)
-	if err != nil {
-		return err
+		return fmt.Errorf("check bucket: %w", err)
 	}
 	if !ok {
-		return errors.New("publish rejected")
+		return errors.New("missing bucket")
 	}
 	return nil
 }
-func (a *app) process(ctx context.Context, id string) error {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	tx, err := a.db.BeginTx(ctx, nil)
+
+func (o objects) put(ctx context.Context, key string, b []byte, mime string) error {
+	_, err := o.client.PutObject(ctx, o.bucket, key, bytes.NewReader(b), int64(len(b)), minio.PutObjectOptions{ContentType: mime})
+	if err != nil {
+		return fmt.Errorf("put %s: %w", key, err)
+	}
+	return nil
+}
+
+func readObject(r io.Reader) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if len(b) > limit {
+		return nil, errOversize
+	}
+	return b, err
+}
+
+func (o objects) get(ctx context.Context, key string) ([]byte, error) {
+	f, err := o.client.GetObject(ctx, o.bucket, key, minio.GetObjectOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", key, err)
+	}
+	defer func() { _ = f.Close() }()
+	b, err := readObject(f)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", key, err)
+	}
+	return b, nil
+}
+
+func (o objects) remove(ctx context.Context, key string) error {
+	if err := o.client.RemoveObject(ctx, o.bucket, key, minio.RemoveObjectOptions{}); err != nil {
+		return fmt.Errorf("remove %s: %w", key, err)
+	}
+	return nil
+}
+
+func migrate(ctx context.Context, pool *pgxpool.Pool) error {
+	db := stdlib.OpenDBFromPool(pool)
+	defer func() { _ = db.Close() }()
+	dir, err := fs.Sub(migrations, "migrations")
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	var state string
-	if err = tx.QueryRowContext(ctx, "SELECT status FROM avatars WHERE id=$1 FOR UPDATE", id).Scan(&state); err != nil {
+	locker, err := lock.NewPostgresSessionLocker(lock.WithLockTimeout(1, 20))
+	if err != nil {
 		return err
 	}
-	switch state {
-	case "deleting":
-		for _, key := range []string{id, id + "/100x100", id + "/300x300"} {
-			if err = a.files.remove(ctx, key); err != nil {
-				return err
-			}
-		}
-		state = "deleted"
-	case "processing":
-		b, err := a.files.get(ctx, id)
-		if err != nil {
-			return err
-		}
-		src, _, err := image.Decode(bytes.NewReader(b))
-		if err != nil {
-			return err
-		}
-		for i, n := range []int{100, 300} {
-			data, err := thumb(src, n)
-			if err != nil {
-				return err
-			}
-			if err = a.files.put(ctx, id+"/"+sizes[i], data, "image/jpeg"); err != nil {
-				return err
-			}
-		}
-		state = "completed"
-	default:
-		return nil
-	}
-	if _, err = tx.ExecContext(ctx, "UPDATE avatars SET status=$2,updated_at=now() WHERE id=$1", id, state); err != nil {
+	provider, err := goose.NewProvider(goose.DialectPostgres, db, dir, goose.WithSessionLocker(locker))
+	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	_, err = provider.Up(ctx)
+	return err
+}
+
+type Service struct {
+	*app
+	pool *pgxpool.Pool
+	cfg  Config
+}
+
+func (s *Service) Close() { s.pool.Close() }
+
+func New(ctx context.Context, c Config) (*Service, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cfg, err := pgxpool.ParseConfig(c.Database)
+	if err != nil {
+		return nil, errors.New("invalid DATABASE_URL")
+	}
+	cfg.MaxConns = 16
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("connect database: %w", err)
+	}
+	if err = migrate(ctx, pool); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
+	client, err := minio.New(c.Host, &minio.Options{Creds: credentials.NewStaticV4(c.User, c.Password, ""), Secure: c.TLS})
+	if err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("initialize S3: %w", err)
+	}
+	files := objects{client, c.Bucket}
+	if files.check(ctx) != nil {
+		if err = client.MakeBucket(ctx, c.Bucket, minio.MakeBucketOptions{}); err != nil && files.check(ctx) != nil {
+			pool.Close()
+			return nil, fmt.Errorf("create bucket: %w", err)
+		}
+	}
+	s := &Service{&app{db: pool, files: files}, pool, c}
+	s.brokerOK = s.probe
+	return s, nil
 }

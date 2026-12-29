@@ -1,0 +1,164 @@
+package avatar
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	amqp "github.com/rabbitmq/amqp091-go"
+	"golang.org/x/sync/errgroup"
+)
+
+func (s *Service) dial(ctx context.Context) (*amqp.Connection, error) {
+	return amqp.DialConfig(s.cfg.AMQP, amqp.Config{Dial: func(network, address string) (net.Conn, error) {
+		d := net.Dialer{Timeout: 2 * time.Second}
+		c, err := d.DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		if err = c.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			_ = c.Close()
+			return nil, err
+		}
+		return c, nil
+	}})
+}
+
+func (s *Service) probe(ctx context.Context) error {
+	c, err := s.dial(ctx)
+	if err != nil {
+		return fmt.Errorf("AMQP probe: %w", err)
+	}
+	return c.CloseDeadline(time.Now().Add(300 * time.Millisecond))
+}
+
+type session func(context.Context, *amqp.Channel) error
+
+func (s *Service) connect(ctx context.Context, run session) error {
+	c, err := s.dial(ctx)
+	if err != nil {
+		return fmt.Errorf("dial: %w", err)
+	}
+	defer func() { _ = c.CloseDeadline(time.Now().Add(time.Second)) }()
+	ch, err := c.Channel()
+	if err != nil {
+		return fmt.Errorf("channel: %w", err)
+	}
+	if err = ch.ExchangeDeclare(queue, "direct", true, false, false, false, nil); err != nil {
+		return fmt.Errorf("declare exchange: %w", err)
+	}
+	if _, err = ch.QueueDeclare(queue, true, false, false, false, nil); err != nil {
+		return fmt.Errorf("declare queue: %w", err)
+	}
+	if err = ch.QueueBind(queue, "work", queue, false, nil); err != nil {
+		return fmt.Errorf("bind queue: %w", err)
+	}
+	return run(ctx, ch)
+}
+
+func (s *Service) reconnect(ctx context.Context, run session) error {
+	for ctx.Err() == nil {
+		err := s.connect(ctx, run)
+		if ctx.Err() != nil {
+			return nil
+		}
+		slog.Error("AMQP reconnect", "error", err)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(2 * time.Second):
+		}
+	}
+	return nil
+}
+
+func (s *Service) Worker(ctx context.Context) error { return s.reconnect(ctx, s.consume) }
+
+func (s *Service) consume(ctx context.Context, ch *amqp.Channel) error {
+	if err := ch.Qos(1, 0, false); err != nil {
+		return fmt.Errorf("qos: %w", err)
+	}
+	jobs, err := ch.ConsumeWithContext(ctx, queue, "", false, false, false, false, nil)
+	if err != nil {
+		return fmt.Errorf("consume: %w", err)
+	}
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return nil
+		case job, ok := <-jobs:
+			if !ok {
+				return errors.New("delivery channel closed")
+			}
+			// Finish the in-flight delivery before closing the connection.
+			jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 38*time.Second)
+			err = s.process(jobCtx, string(job.Body), job.MessageId)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("process delivery: %w", err)
+			}
+			if err = job.Ack(false); err != nil {
+				return fmt.Errorf("ack %s: %w", job.MessageId, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) publish(ctx context.Context, ch *amqp.Channel) error {
+	if err := ch.Confirm(false); err != nil {
+		return fmt.Errorf("enable confirmations: %w", err)
+	}
+	ticker := time.NewTicker(400 * time.Millisecond)
+	defer ticker.Stop()
+	closed := ch.NotifyClose(make(chan *amqp.Error, 1))
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case cause := <-closed:
+			if cause != nil {
+				return fmt.Errorf("publisher closed: %w", cause)
+			}
+			return errors.New("publisher closed")
+		case <-ticker.C:
+			for range 20 {
+				err := s.dispatch(ctx, channelPublisher{ch})
+				if errors.Is(err, pgx.ErrNoRows) {
+					break
+				}
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+}
+
+func (s *Service) Server(ctx context.Context) error {
+	srv := http.Server{Addr: s.cfg.Addr, Handler: s.routes(), ReadTimeout: 30 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 60 * time.Second}
+	group, life := errgroup.WithContext(ctx)
+	group.Go(func() error { return s.reconnect(life, s.publish) })
+	group.Go(func() error {
+		err := srv.ListenAndServe()
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	})
+	group.Go(func() error {
+		<-life.Done()
+		stop, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(stop); err != nil {
+			return errors.Join(err, srv.Close())
+		}
+		return nil
+	})
+	return group.Wait()
+}
