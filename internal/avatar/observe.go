@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/prometheus/client_golang/prometheus"
@@ -65,14 +67,14 @@ func (q logQueue) send(ctx context.Context, url, service string) {
 				drops.Inc()
 				continue
 			}
-			res.Body.Close()
+			_ = res.Body.Close()
 			if res.StatusCode/100 != 2 {
 				drops.Inc()
 			}
 		}
 	}
 }
-func telemetry(ctx context.Context, worker bool) (func(), error) {
+func Telemetry(ctx context.Context, worker bool) (func(), error) {
 	service := "avatar-api"
 	if worker {
 		service = "avatar-worker"
@@ -162,4 +164,19 @@ func observe(next http.Handler) http.Handler {
 		}
 		slog.Log(ctx, level, "request", "trace_id", traceID, "route", route, "status", code, "duration_ms", elapsed.Milliseconds())
 	})
+}
+
+// Do not export SQL parameters or raw statements.
+type sqlTracer struct{}
+
+func (sqlTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	ctx, _ = begin(ctx, "postgresql query", trace.SpanKindClient)
+	return ctx
+}
+func (sqlTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
+	span := trace.SpanFromContext(ctx)
+	if data.Err != nil {
+		span.RecordError(data.Err)
+	}
+	span.End()
 }

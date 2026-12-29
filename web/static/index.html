@@ -161,13 +161,13 @@
       }
     });
 
-    async function gallery() {
+    async function gallery(offset = 0) {
       const owner = document.getElementById('userId').value;
       const grid = document.getElementById('gallery');
-      grid.replaceChildren();
+      if (!offset) grid.replaceChildren();
       if (!owner) return;
       try {
-        const response = await fetch('/api/v1/users/' + encodeURIComponent(owner) + '/avatars');
+        const response = await fetch('/api/v1/users/' + encodeURIComponent(owner) + '/avatars?limit=25&offset=' + offset);
         if (!response.ok) throw new Error('Cannot load avatars');
         const items = await response.json();
         if (owner !== document.getElementById('userId').value) return;
@@ -191,10 +191,16 @@
           card.append(picture, remove);
           grid.append(card);
         }
+        if (items.length === 25) {
+          const more = document.createElement('button');
+          more.textContent = 'Load more';
+          more.onclick = () => { more.remove(); gallery(offset + items.length); };
+          grid.append(more);
+        }
       } catch (error) { showError(error.message); }
     }
-    document.getElementById('refresh').onclick = gallery;
-    document.getElementById('userId').onchange = gallery;
+    document.getElementById('refresh').onclick = () => gallery();
+    document.getElementById('userId').onchange = () => gallery();
 
     function setLoading(loading) {
       if (loading) {

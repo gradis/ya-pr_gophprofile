@@ -15,7 +15,7 @@ import (
 func TestTraceAcrossQueue(t *testing.T) {
 	t.Setenv("LOKI_URL", "")
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
-	shutdown, err := telemetry(t.Context(), false)
+	shutdown, err := Telemetry(t.Context(), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,8 +63,12 @@ func TestLogShipping(t *testing.T) {
 	}))
 	defer srv.Close()
 	q := make(logQueue, 1)
-	q.Write([]byte("event"))
-	q.Write([]byte("overflow"))
+	if _, err := q.Write([]byte("event")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.Write([]byte("overflow")); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	go q.send(ctx, srv.URL, "test")
