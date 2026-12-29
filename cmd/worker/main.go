@@ -1,15 +1,32 @@
+// Command worker starts the GophProfile worker.
 package main
 
 import (
-	"fmt"
+	"context"
 	"log"
-	"time"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/gradis/ya-pr_gophprofile/internal/avatar"
 )
 
 func main() {
-	log.Println("Starting worker...")
-	for {
-		fmt.Println("Worker is running...")
-		time.Sleep(10 * time.Second)
+	if err := run(); err != nil {
+		log.Fatal(err)
 	}
+}
+func run() error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	cfg, err := avatar.LoadConfig()
+	if err != nil {
+		return err
+	}
+	service, err := avatar.New(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer service.Close()
+	return service.Worker(ctx)
 }

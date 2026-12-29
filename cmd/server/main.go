@@ -1,18 +1,32 @@
+// Command server starts the GophProfile server.
 package main
 
 import (
-	"fmt"
+	"context"
 	"log"
-	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/gradis/ya-pr_gophprofile/internal/avatar"
 )
 
 func main() {
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintln(w, "Avatar Service is running!")
-	})
-
-	log.Println("Starting server on :8080")
-	if err := http.ListenAndServe(":8080", nil); err != nil {
+	if err := run(); err != nil {
 		log.Fatal(err)
 	}
+}
+func run() error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	cfg, err := avatar.LoadConfig()
+	if err != nil {
+		return err
+	}
+	service, err := avatar.New(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer service.Close()
+	return service.Server(ctx)
 }
