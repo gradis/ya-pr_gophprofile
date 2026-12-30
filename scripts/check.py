@@ -11,20 +11,21 @@ import zlib
 base = "http://127.0.0.1:" + os.getenv("PORT", "18080")
 owner = str(uuid.uuid4())
 trace_id = uuid.uuid4().hex
+bad_trace_id = uuid.uuid4().hex
 
 
-def call(path, method="GET", data=None, expected=200, user=owner):
+def call(path, method="GET", data=None, expected=200, user=owner, trace=None):
     headers = {"X-User-ID": user, "Content-Type": "multipart/form-data; boundary=avatar"}
-    if method == "POST":
-        headers["traceparent"] = f"00-{trace_id}-1234567890abcdef-01"
+    if trace:
+        headers["traceparent"] = f"00-{trace}-1234567890abcdef-01"
     req = urllib.request.Request(base + path, data=data, method=method, headers=headers)
     try:
         response = urllib.request.urlopen(req, timeout=5)
     except urllib.error.HTTPError as error:
         response = error
     with response:
-        if method == "POST":
-            assert response.headers["X-Trace-ID"] == trace_id
+        if trace:
+            assert response.headers["X-Trace-ID"] == trace
         body = response.read()
         assert response.status == expected, (path, response.status, body[:200])
         return body
@@ -47,7 +48,7 @@ else:
 png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
        + chunk(b"IDAT", zlib.compress(bytes([0, 255, 0, 0]))) + chunk(b"IEND", b""))
 data = b'--avatar\r\nContent-Disposition: form-data; name="file"; filename="red.png"\r\n\r\n' + png + b"\r\n--avatar--\r\n"
-url = json.loads(call("/api/v1/avatars", "POST", data, 201))["url"]
+url = json.loads(call("/api/v1/avatars", "POST", data, 201, trace=trace_id))["url"]
 user_path = "/api/v1/users/" + owner + "/avatar"
 assert call(user_path) == png == call(url)
 assert json.loads(call(user_path + "s"))[0]["url"] == url
@@ -68,11 +69,11 @@ assert call(user_path).startswith(b"<svg")
 print("GophProfile integration OK", meta["id"])
 
 # A valid PNG header passes DecodeConfig. Damage the IDAT stream so only
-# the worker sees the failure, then verify retries stop at the configured cap.
+# the worker sees the failure, then verify the worker rejects it without a retry cycle.
 pos = data.index(b"IDAT") + 4
 broken = data[:pos] + bytes([data[pos] ^ 1]) + data[pos + 1:]
-bad_url = json.loads(call("/api/v1/avatars", "POST", broken, 201))["url"]
-for _ in range(75):
+bad_url = json.loads(call("/api/v1/avatars", "POST", broken, 201, trace=bad_trace_id))["url"]
+for _ in range(20):
     bad = json.loads(call(bad_url + "/metadata"))
     if bad["status"] == "failed":
         break
@@ -81,4 +82,4 @@ else:
     raise RuntimeError(bad)
 assert bad["thumbnails"] == []
 call(bad_url, "DELETE", expected=204)
-print("GophProfile retry limit OK", bad["id"])
+print("GophProfile invalid image rejected", bad["id"])

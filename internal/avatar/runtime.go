@@ -67,9 +67,9 @@ type objects struct {
 
 var errOversize = errors.New("object exceeds size limit")
 
-func (o objects) check(ctx context.Context) error {
+func (o objects) check(ctx context.Context) (resultErr error) {
 	ctx, span := begin(ctx, "s3.check", trace.SpanKindClient)
-	defer span.End()
+	defer func() { recordFailure(span, resultErr); span.End() }()
 	ok, err := o.client.BucketExists(ctx, o.bucket)
 	if err != nil {
 		return fmt.Errorf("check bucket: %w", err)
@@ -80,9 +80,9 @@ func (o objects) check(ctx context.Context) error {
 	return nil
 }
 
-func (o objects) put(ctx context.Context, key string, b []byte, mime string) error {
+func (o objects) put(ctx context.Context, key string, b []byte, mime string) (resultErr error) {
 	ctx, span := begin(ctx, "s3.put", trace.SpanKindClient)
-	defer span.End()
+	defer func() { recordFailure(span, resultErr); span.End() }()
 	_, err := o.client.PutObject(ctx, o.bucket, key, bytes.NewReader(b), int64(len(b)), minio.PutObjectOptions{ContentType: mime})
 	if err != nil {
 		return fmt.Errorf("put %s: %w", key, err)
@@ -98,9 +98,9 @@ func readObject(r io.Reader) ([]byte, error) {
 	return b, err
 }
 
-func (o objects) get(ctx context.Context, key string) ([]byte, error) {
+func (o objects) get(ctx context.Context, key string) (result []byte, resultErr error) {
 	ctx, span := begin(ctx, "s3.get", trace.SpanKindClient)
-	defer span.End()
+	defer func() { recordFailure(span, resultErr); span.End() }()
 	f, err := o.client.GetObject(ctx, o.bucket, key, minio.GetObjectOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", key, err)
@@ -113,9 +113,9 @@ func (o objects) get(ctx context.Context, key string) ([]byte, error) {
 	return b, nil
 }
 
-func (o objects) remove(ctx context.Context, key string) error {
+func (o objects) remove(ctx context.Context, key string) (resultErr error) {
 	ctx, span := begin(ctx, "s3.remove", trace.SpanKindClient)
-	defer span.End()
+	defer func() { recordFailure(span, resultErr); span.End() }()
 	if err := o.client.RemoveObject(ctx, o.bucket, key, minio.RemoveObjectOptions{}); err != nil {
 		return fmt.Errorf("remove %s: %w", key, err)
 	}

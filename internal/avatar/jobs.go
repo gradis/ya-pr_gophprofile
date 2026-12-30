@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"log/slog"
+
 	"time"
 
 	"github.com/google/uuid"
@@ -15,7 +15,14 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-const maxAttempts = 5
+// Nine exponential waits (2 through 512 seconds) span just over 17 minutes.
+const maxAttempts = 10
+
+var (
+	errPublish      = errors.New("publish")
+	errInvalidImage = errors.New("invalid image")
+)
+
 const queue = "avatars"
 
 type publisher interface {
@@ -59,7 +66,8 @@ func (a *app) dispatch(ctx context.Context, p publisher) error {
 	defer span.End()
 	msg := amqp.Publishing{Headers: amqp.Table{"traceparent": parent(ctx)}, MessageId: token, Type: string(state), Body: []byte(id), DeliveryMode: amqp.Persistent}
 	if err = p.publish(ctx, msg); err != nil {
-		return fmt.Errorf("publish %s: %w", id, err)
+		recordFailure(span, err)
+		return fmt.Errorf("%w %s: %w", errPublish, id, err)
 	}
 	// A fast worker may have claimed or even completed this job already.
 	_, err = a.db.Exec(ctx, "UPDATE avatars SET retry_at='infinity' WHERE id=$1 AND token=$2 AND working_until IS NULL", id, token)
@@ -87,10 +95,11 @@ func (a *app) process(ctx context.Context, id, token string) error {
 	if workErr != nil {
 		attempts++
 		next = state
-		if attempts >= maxAttempts {
+		if errors.Is(workErr, errInvalidImage) || errors.Is(workErr, errOversize) || attempts >= maxAttempts {
 			next = failed
 		}
-		slog.Error("job failed", "id", id, "attempt", attempts, "status", next, "error", workErr)
+		recordFailure(trace.SpanFromContext(ctx), workErr)
+		traceLogger(ctx).Error("job failed", "id", id, "attempt", attempts, "status", next, "error", workErr)
 	}
 	// DELETE invalidates the token. Never restore a deleted avatar.
 	tag, err := a.db.Exec(ctx, `UPDATE avatars SET status=$3,attempts=$4,token=NULL,working_until=NULL,updated_at=now(),
@@ -108,7 +117,9 @@ func (a *app) process(ctx context.Context, id, token string) error {
 	return nil
 }
 
-func (a *app) transform(ctx context.Context, id string, state status) (status, error) {
+func (a *app) transform(ctx context.Context, id string, state status) (outcome status, resultErr error) {
+	ctx, span := begin(ctx, "avatars transform", trace.SpanKindInternal)
+	defer func() { recordFailure(span, resultErr); span.End() }()
 	if state == deleting {
 		keys := []string{id}
 		for _, size := range sizes {
@@ -126,11 +137,11 @@ func (a *app) transform(ctx context.Context, id string, state status) (status, e
 		return state, fmt.Errorf("read %s: %w", id, err)
 	}
 	if _, _, err = parse(b); err != nil {
-		return state, fmt.Errorf("validate %s: %w", id, err)
+		return state, fmt.Errorf("%w: validate %s: %w", errInvalidImage, id, err)
 	}
 	src, _, err := image.Decode(bytes.NewReader(b))
 	if err != nil {
-		return state, fmt.Errorf("decode %s: %w", id, err)
+		return state, fmt.Errorf("%w: decode %s: %w", errInvalidImage, id, err)
 	}
 	for _, size := range sizes {
 		data, err := thumb(src, size.side)

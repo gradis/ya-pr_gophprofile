@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -11,10 +12,9 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"go.opentelemetry.io/otel"
@@ -28,13 +28,14 @@ import (
 )
 
 var (
-	requests     = promauto.NewCounterVec(prometheus.CounterOpts{Name: "avatars_http_requests_total", Help: "HTTP responses by route and status."}, []string{"route", "method", "code"})
-	duration     = promauto.NewHistogramVec(prometheus.HistogramOpts{Name: "avatars_http_duration_seconds", Help: "HTTP latency."}, []string{"route"})
-	uploads      = promauto.NewCounterVec(prometheus.CounterOpts{Name: "avatars_uploads_total", Help: "Upload attempts."}, []string{"status"})
-	storageBytes = promauto.NewGauge(prometheus.GaugeOpts{Name: "avatars_storage_bytes", Help: "Bytes in active originals."})
-	connections  = promauto.NewGauge(prometheus.GaugeOpts{Name: "avatars_db_connections", Help: "Open PostgreSQL connections."})
-	depth        = promauto.NewGauge(prometheus.GaugeOpts{Name: "avatars_queue_depth", Help: "Ready RabbitMQ messages."})
-	drops        = promauto.NewCounter(prometheus.CounterOpts{Name: "avatars_log_drops_total", Help: "Log entries not delivered to Loki."})
+	requests       = promauto.NewCounterVec(prometheus.CounterOpts{Name: "avatars_http_requests_total", Help: "HTTP responses by route and status."}, []string{"route", "method", "code"})
+	duration       = promauto.NewHistogramVec(prometheus.HistogramOpts{Name: "avatars_http_duration_seconds", Help: "HTTP latency."}, []string{"route"})
+	uploads        = promauto.NewCounterVec(prometheus.CounterOpts{Name: "avatars_uploads_total", Help: "Upload attempts."}, []string{"status"})
+	uploadDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{Name: "avatars_upload_duration_seconds", Help: "Upload HTTP duration by outcome."}, []string{"status"})
+	storageBytes   = promauto.NewGauge(prometheus.GaugeOpts{Name: "avatars_storage_bytes", Help: "Bytes in active originals."})
+	connections    = promauto.NewGauge(prometheus.GaugeOpts{Name: "avatars_db_connections", Help: "Open PostgreSQL connections."})
+	depth          = promauto.NewGauge(prometheus.GaugeOpts{Name: "avatars_queue_depth", Help: "Ready RabbitMQ messages."})
+	drops          = promauto.NewCounter(prometheus.CounterOpts{Name: "avatars_log_drops_total", Help: "Log entries not delivered to Loki."})
 )
 
 type logQueue chan string
@@ -47,6 +48,7 @@ func (q logQueue) Write(p []byte) (int, error) {
 	}
 	return len(p), nil
 }
+
 func (q logQueue) send(ctx context.Context, url, service string) {
 	c := &http.Client{Timeout: 2 * time.Second}
 	for {
@@ -74,6 +76,7 @@ func (q logQueue) send(ctx context.Context, url, service string) {
 		}
 	}
 }
+
 func Telemetry(ctx context.Context, worker bool) (func(), error) {
 	service := "avatar-api"
 	if worker {
@@ -105,17 +108,21 @@ func Telemetry(ctx context.Context, worker bool) (func(), error) {
 		_ = tp.Shutdown(stop)
 	}, nil
 }
+
 func parent(ctx context.Context) string {
 	carrier := propagation.MapCarrier{}
 	propagation.TraceContext{}.Inject(ctx, carrier)
 	return carrier["traceparent"]
 }
+
 func resume(ctx context.Context, value string) context.Context {
 	return propagation.TraceContext{}.Extract(ctx, propagation.MapCarrier{"traceparent": value})
 }
+
 func begin(ctx context.Context, name string, kind trace.SpanKind) (context.Context, trace.Span) {
 	return otel.Tracer("gophprofile").Start(ctx, name, trace.WithSpanKind(kind))
 }
+
 func observe(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/metrics" {
@@ -161,6 +168,7 @@ func observe(next http.Handler) http.Handler {
 				status = "error"
 			}
 			uploads.WithLabelValues(status).Inc()
+			uploadDuration.WithLabelValues(status).Observe(elapsed.Seconds())
 		}
 		slog.Log(ctx, level, "request", "trace_id", traceID, "route", route, "status", code, "duration_ms", elapsed.Milliseconds())
 	})
@@ -173,10 +181,26 @@ func (sqlTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQu
 	ctx, _ = begin(ctx, "postgresql query", trace.SpanKindClient)
 	return ctx
 }
+
 func (sqlTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
 	span := trace.SpanFromContext(ctx)
-	if data.Err != nil {
-		span.RecordError(data.Err)
-	}
+	recordFailure(span, data.Err)
 	span.End()
+}
+
+// Cancellations and empty query results are expected control flow.
+func recordFailure(span trace.Span, err error) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, pgx.ErrNoRows) {
+		return
+	}
+	span.RecordError(err)
+	span.SetStatus(codes.Error, "operation failed")
+}
+
+func traceLogger(ctx context.Context) *slog.Logger {
+	sc := trace.SpanContextFromContext(ctx)
+	if !sc.IsValid() {
+		return slog.Default()
+	}
+	return slog.With("trace_id", sc.TraceID().String(), "span_id", sc.SpanID().String())
 }

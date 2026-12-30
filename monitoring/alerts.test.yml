@@ -1,0 +1,53 @@
+rule_files: [alerts.yml]
+evaluation_interval: 15s
+tests:
+  - name: sustained failures and slow requests
+    interval: 15s
+    input_series:
+      - series: 'avatars_http_requests_total{code="503"}'
+        values: '0+2x28'
+      - series: 'avatars_http_requests_total{code="200"}'
+        values: '0+8x28'
+      - series: 'avatars_http_duration_seconds_bucket{le="5"}'
+        values: '0+8x28'
+      - series: 'avatars_http_duration_seconds_bucket{le="10"}'
+        values: '0+10x28'
+      - series: 'avatars_http_duration_seconds_bucket{le="+Inf"}'
+        values: '0+10x28'
+    alert_rule_test:
+      - {alertname: HighErrorRate, eval_time: 5m, exp_alerts: []}
+      - alertname: HighErrorRate
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels: {severity: warning}
+      - {alertname: HighResponseTime, eval_time: 2m, exp_alerts: []}
+      - alertname: HighResponseTime
+        eval_time: 3m
+        exp_alerts:
+          - exp_labels: {severity: critical}
+  - name: healthy traffic
+    interval: 15s
+    input_series:
+      - series: 'avatars_http_requests_total{code="503"}'
+        values: '0+1x28'
+      - series: 'avatars_http_requests_total{code="200"}'
+        values: '0+19x28'
+      - series: 'avatars_http_duration_seconds_bucket{le="5"}'
+        values: '0+20x28'
+      - series: 'avatars_http_duration_seconds_bucket{le="+Inf"}'
+        values: '0+20x28'
+    alert_rule_test:
+      - {alertname: HighErrorRate, eval_time: 6m, exp_alerts: []}
+      - {alertname: HighResponseTime, eval_time: 6m, exp_alerts: []}
+  - name: outage and recovery
+    interval: 15s
+    input_series:
+      - series: 'up{job="avatars",instance="server:8080"}'
+        values: '1 0 0 0 0 0 1'
+    alert_rule_test:
+      - {alertname: APIUnavailable, eval_time: 1m, exp_alerts: []}
+      - alertname: APIUnavailable
+        eval_time: 1m15s
+        exp_alerts:
+          - exp_labels: {job: avatars, instance: 'server:8080', severity: critical}
+      - {alertname: APIUnavailable, eval_time: 1m30s, exp_alerts: []}

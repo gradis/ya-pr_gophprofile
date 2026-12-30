@@ -10,7 +10,7 @@ import (
 	"image/jpeg"
 	_ "image/png"
 	"io"
-	"log/slog"
+
 	"net/http"
 	"net/url"
 	"regexp"
@@ -113,11 +113,14 @@ func fail(w http.ResponseWriter, code int, msg string) {
 	reply(w, code, map[string]string{"error": msg})
 }
 
-func problem(w http.ResponseWriter, op string, err error) {
+func problem(ctx context.Context, w http.ResponseWriter, op string, err error) {
 	var obj minio.ErrorResponse
 	var dbErr *pgconn.PgError
 	code := 503
 	switch {
+	case errors.Is(err, context.Canceled):
+		fail(w, http.StatusRequestTimeout, http.StatusText(http.StatusRequestTimeout))
+		return
 	case errors.Is(err, pgx.ErrNoRows), errors.As(err, &obj) && obj.Code == "NoSuchKey":
 		fail(w, 404, "Avatar not found")
 		return
@@ -126,7 +129,7 @@ func problem(w http.ResponseWriter, op string, err error) {
 	case errors.Is(err, errOversize), errors.As(err, &dbErr):
 		code = 500
 	}
-	slog.Error(op, "error", err)
+	traceLogger(ctx).Error(op, "error", err)
 	fail(w, code, http.StatusText(code))
 }
 
@@ -151,7 +154,7 @@ func (a *app) health(w http.ResponseWriter, r *http.Request) {
 		checks[v.name] = v.err == nil
 		if v.err != nil {
 			code = 503
-			slog.Error("health probe", "component", v.name, "error", v.err)
+			traceLogger(r.Context()).Error("health probe", "component", v.name, "error", v.err)
 		}
 	}
 	reply(w, code, checks)
@@ -214,7 +217,7 @@ func (a *app) upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := a.files.put(ctx, id, data, mime); err != nil {
-		problem(w, "upload "+id, err)
+		problem(r.Context(), w, "upload "+id, err)
 		return
 	}
 	var created time.Time
@@ -223,9 +226,9 @@ func (a *app) upload(w http.ResponseWriter, r *http.Request) {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if e := a.files.remove(cleanup, id); e != nil {
-			slog.Error("cleanup upload", "id", id, "error", e)
+			traceLogger(r.Context()).Error("cleanup upload", "id", id, "error", e)
 		}
-		problem(w, "insert "+id, err)
+		problem(r.Context(), w, "insert "+id, err)
 		return
 	}
 	reply(w, 201, record{ID: id, User: user, Name: h.Filename, MIME: mime, Size: len(data), Dimensions: dims, Status: processing, Thumbs: []map[string]string{}, Created: created, Updated: created, URL: "/api/v1/avatars/" + id})
@@ -298,7 +301,7 @@ func (a *app) read(mode operation) http.HandlerFunc {
 		}
 		items, err := a.find(ctx, id, user, count, offset)
 		if err != nil {
-			problem(w, "find avatar", err)
+			problem(r.Context(), w, "find avatar", err)
 			return
 		}
 		if mode == gallery {
@@ -322,7 +325,7 @@ func (a *app) read(mode operation) http.HandlerFunc {
 			}
 			_, err = a.db.Exec(ctx, "UPDATE avatars SET deleted_at=now(),updated_at=now(),status='deleting',retry_at=coalesce(working_until,now()),attempts=0,token=NULL,trace_parent=$2 WHERE id=$1 AND deleted_at IS NULL", v.ID, parent(ctx))
 			if err != nil {
-				problem(w, "delete "+v.ID, err)
+				problem(r.Context(), w, "delete "+v.ID, err)
 				return
 			}
 			w.WriteHeader(204)
@@ -354,13 +357,13 @@ func (a *app) read(mode operation) http.HandlerFunc {
 		}
 		data, err := a.files.get(ctx, key)
 		if err != nil {
-			problem(w, "get "+key, err)
+			problem(r.Context(), w, "get "+key, err)
 			return
 		}
 		w.Header().Set("Content-Type", v.MIME)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if _, err := w.Write(data); err != nil {
-			slog.Warn("write avatar", "error", err)
+			traceLogger(r.Context()).Warn("write avatar", "error", err)
 		}
 	}
 }
