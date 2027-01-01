@@ -23,12 +23,12 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	shutdown, err := avatar.Telemetry(ctx, true)
+	logger, shutdown, err := avatar.Telemetry(ctx, true)
 	if err != nil {
 		return err
 	}
 	defer shutdown()
-	service, err := avatar.New(ctx, cfg)
+	service, err := avatar.New(ctx, cfg, logger)
 	if err != nil {
 		return err
 	}

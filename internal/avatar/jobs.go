@@ -64,7 +64,7 @@ func (a *app) dispatch(ctx context.Context, p publisher) error {
 	}
 	ctx, span := begin(resume(ctx, tp), "avatars publish", trace.SpanKindProducer)
 	defer span.End()
-	msg := amqp.Publishing{Headers: amqp.Table{"traceparent": parent(ctx)}, MessageId: token, Type: string(state), Body: []byte(id), DeliveryMode: amqp.Persistent}
+	msg := amqp.Publishing{Headers: messageHeaders(ctx), MessageId: token, Type: string(state), Body: []byte(id), DeliveryMode: amqp.Persistent}
 	if err = p.publish(ctx, msg); err != nil {
 		recordFailure(span, err)
 		return fmt.Errorf("%w %s: %w", errPublish, id, err)
@@ -77,7 +77,18 @@ func (a *app) dispatch(ctx context.Context, p publisher) error {
 	return nil
 }
 
-func (a *app) process(ctx context.Context, id, token string) error {
+func rejected(err error) bool { return errors.Is(err, errInvalidImage) || errors.Is(err, errOversize) }
+
+func (a *app) process(ctx context.Context, id, token string) (resultErr error) {
+	start := time.Now()
+	outcome := "duplicate"
+	defer func() {
+		if resultErr != nil {
+			outcome = "error"
+		}
+		jobsTotal.WithLabelValues(outcome).Inc()
+		jobTime.Observe(time.Since(start).Seconds())
+	}()
 	var state status
 	var attempts int
 	err := a.db.QueryRow(ctx, `UPDATE avatars SET working_until=now()+interval '45 seconds',retry_at=now()+interval '45 seconds'
@@ -92,14 +103,22 @@ func (a *app) process(ctx context.Context, id, token string) error {
 	work, cancel := context.WithTimeout(ctx, 30*time.Second)
 	next, workErr := a.transform(work, id, state)
 	cancel()
+	outcome = string(next)
 	if workErr != nil {
 		attempts++
-		next = state
-		if errors.Is(workErr, errInvalidImage) || errors.Is(workErr, errOversize) || attempts >= maxAttempts {
+		if rejected(workErr) {
 			next = failed
+			outcome = "rejected"
+			a.logger.InfoContext(ctx, "job rejected", "id", id, "status", outcome, "reason", workErr.Error())
+		} else {
+			next = state
+			outcome = "retry"
+			if attempts >= maxAttempts {
+				next = failed
+				outcome = "failed"
+			}
+			a.logger.ErrorContext(ctx, "job failed", "id", id, "attempt", attempts, "status", outcome, "error", workErr)
 		}
-		recordFailure(trace.SpanFromContext(ctx), workErr)
-		traceLogger(ctx).Error("job failed", "id", id, "attempt", attempts, "status", next, "error", workErr)
 	}
 	// DELETE invalidates the token. Never restore a deleted avatar.
 	tag, err := a.db.Exec(ctx, `UPDATE avatars SET status=$3,attempts=$4,token=NULL,working_until=NULL,updated_at=now(),
@@ -107,6 +126,9 @@ func (a *app) process(ctx context.Context, id, token string) error {
  WHERE id=$1 AND token=$2 AND status=$5`, id, token, next, attempts, state)
 	if err != nil {
 		return fmt.Errorf("finish %s: %w", id, err)
+	}
+	if tag.RowsAffected() == 0 {
+		outcome = "superseded"
 	}
 	if tag.RowsAffected() == 0 && state == processing {
 		_, err = a.db.Exec(ctx, "UPDATE avatars SET retry_at=now(),working_until=NULL WHERE id=$1 AND status='deleting' AND token IS NULL", id)

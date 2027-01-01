@@ -29,6 +29,6 @@ services:
     image: grafana/grafana:12.1.1
     ports: ["127.0.0.1:13000:3000"]
     environment:
-      GF_SECURITY_ADMIN_PASSWORD: ${GF_PASSWORD:-devgrafana}
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_PASSWORD:?Set GF_PASSWORD in .env}
     volumes:
       - ./monitoring/grafana:/etc/grafana/provisioning:ro

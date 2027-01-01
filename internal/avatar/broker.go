@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net"
 	"net/http"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/jackc/pgx/v5"
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -31,19 +34,20 @@ func (s *Service) dial(ctx context.Context) (*amqp.Connection, error) {
 }
 
 func (s *Service) probe(ctx context.Context) error {
-	return probeBroker(s.dial(ctx))
+	c, err := s.dial(ctx)
+	return s.probeBroker(ctx, c, err)
 }
 
 type probeConnection interface {
 	CloseDeadline(time.Time) error
 }
 
-func probeBroker(c probeConnection, err error) error {
+func (a *app) probeBroker(ctx context.Context, c probeConnection, err error) error {
 	if err != nil {
 		return fmt.Errorf("AMQP probe: %w", err)
 	}
 	if err = c.CloseDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
-		slog.Warn("close AMQP probe", "error", err)
+		a.logger.WarnContext(ctx, "close AMQP probe", "error", err)
 	}
 	return nil
 }
@@ -78,7 +82,7 @@ func (s *Service) reconnect(ctx context.Context, run session) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		slog.Error("AMQP reconnect", "error", err)
+		s.logger.ErrorContext(ctx, "AMQP reconnect", "error", err)
 		select {
 		case <-ctx.Done():
 			return nil
@@ -88,7 +92,17 @@ func (s *Service) reconnect(ctx context.Context, run session) error {
 	return nil
 }
 
-func (s *Service) Worker(ctx context.Context) error { return s.reconnect(ctx, s.consume) }
+func (s *Service) Worker(ctx context.Context) error {
+	// Expose a zero baseline so the first failure is visible to increase().
+	for _, outcome := range []string{"completed", "deleted", "retry", "rejected", "failed", "error"} {
+		jobsTotal.WithLabelValues(outcome)
+	}
+	mux := http.NewServeMux()
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(jobsTotal, jobTime, drops, collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	mux.Handle("/metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
+	return s.serve(ctx, ":9091", mux, s.consume)
+}
 
 func (s *Service) consume(ctx context.Context, ch *amqp.Channel) error {
 	if err := ch.Qos(1, 0, false); err != nil {
@@ -108,13 +122,13 @@ func (s *Service) consume(ctx context.Context, ch *amqp.Channel) error {
 			}
 			// Finish the in-flight delivery before closing the connection.
 			jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 38*time.Second)
-			tp, _ := job.Headers["traceparent"].(string)
-			jobCtx, span := begin(resume(jobCtx, tp), "avatars consume", trace.SpanKindConsumer)
+
+			jobCtx, span := begin(messageContext(jobCtx, job.Headers), "avatars consume", trace.SpanKindConsumer)
 			err = s.process(jobCtx, string(job.Body), job.MessageId)
 			if err != nil {
 				recordFailure(span, err)
 			}
-			slog.Info("delivery handled", "message_id", job.MessageId, "trace_id", span.SpanContext().TraceID().String(), "error", err)
+			s.logger.InfoContext(jobCtx, "delivery handled", "message_id", job.MessageId, "error", err)
 			span.End()
 			cancel()
 			if err != nil {
@@ -148,13 +162,8 @@ func (s *Service) publish(ctx context.Context, ch *amqp.Channel) error {
 		case <-ticker.C:
 			if time.Since(collected) > 5*time.Second {
 				collected = time.Now()
-				connections.Set(float64(s.pool.Stat().TotalConns()))
 				if q, err := ch.QueueDeclarePassive(queue, true, false, false, false, nil); err == nil {
 					depth.Set(float64(q.Messages))
-				}
-				var sum float64
-				if err := s.db.QueryRow(ctx, "SELECT COALESCE(SUM(bytes),0) FROM avatars WHERE deleted_at IS NULL").Scan(&sum); err == nil {
-					storageBytes.Set(sum)
 				}
 			}
 			if err := s.dispatchBatch(ctx, channelPublisher{ch}); err != nil {
@@ -177,7 +186,7 @@ func (a *app) dispatchBatch(ctx context.Context, p publisher) error {
 		case errors.Is(err, pgx.ErrNoRows), ctx.Err() != nil:
 			return nil
 		default:
-			slog.Error("dispatch database operation", "error", err)
+			a.logger.ErrorContext(ctx, "dispatch database operation", "error", err)
 			return nil
 		}
 	}
@@ -185,9 +194,38 @@ func (a *app) dispatchBatch(ctx context.Context, p publisher) error {
 }
 
 func (s *Service) Server(ctx context.Context) error {
-	srv := http.Server{Addr: s.cfg.Addr, Handler: s.routes(), ReadTimeout: 30 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 60 * time.Second}
 	group, life := errgroup.WithContext(ctx)
-	group.Go(func() error { return s.reconnect(life, s.publish) })
+	group.Go(func() error { return s.collectDB(life) })
+	group.Go(func() error { return s.serve(life, s.cfg.Addr, s.routes(), s.publish) })
+	return group.Wait()
+}
+
+func (s *Service) collectDB(ctx context.Context) error {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		connections.Set(float64(s.pool.Stat().TotalConns()))
+		query, cancel := context.WithTimeout(ctx, 2*time.Second)
+		var sum float64
+		err := s.db.QueryRow(query, "SELECT COALESCE(SUM(bytes),0) FROM avatars WHERE deleted_at IS NULL").Scan(&sum)
+		cancel()
+		if err == nil {
+			storageBytes.Set(sum)
+		} else if ctx.Err() == nil {
+			s.logger.WarnContext(ctx, "storage metric unavailable", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *Service) serve(ctx context.Context, addr string, handler http.Handler, run session) error {
+	srv := http.Server{Addr: addr, Handler: handler, ReadTimeout: 30 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 60 * time.Second}
+	group, life := errgroup.WithContext(ctx)
+	group.Go(func() error { return s.reconnect(life, run) })
 	group.Go(func() error {
 		err := srv.ListenAndServe()
 		if errors.Is(err, http.ErrServerClosed) {

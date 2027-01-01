@@ -1,8 +1,9 @@
 x-app: &app
   build: .
   restart: on-failure
-  stop_grace_period: 50s
+  stop_grace_period: 55s
   environment:
+    LOG_LEVEL: ${LOG_LEVEL:-info}
     DATABASE_URL: postgres://avatars:${DB_PASS:?Set DB_PASS in .env}@db:5432/avatars?sslmode=disable
     S3_HOST: minio:9000
     S3_USER: avatars

@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -67,9 +70,25 @@ type objects struct {
 
 var errOversize = errors.New("object exceeds size limit")
 
+func (o objects) finishSpan(span trace.Span, op, key string, size int, err error) {
+	defer span.End()
+	span.SetAttributes(attribute.String("aws.s3.bucket", o.bucket), attribute.String("rpc.method", op))
+	if key != "" {
+		span.SetAttributes(attribute.String("aws.s3.key", key))
+	}
+	if size >= 0 {
+		span.SetAttributes(attribute.Int("object.size", size))
+	}
+	var resp minio.ErrorResponse
+	if errors.As(err, &resp) {
+		span.SetAttributes(attribute.String("error.type", resp.Code))
+	}
+	recordFailure(span, err)
+}
+
 func (o objects) check(ctx context.Context) (resultErr error) {
 	ctx, span := begin(ctx, "s3.check", trace.SpanKindClient)
-	defer func() { recordFailure(span, resultErr); span.End() }()
+	defer func() { o.finishSpan(span, "HeadBucket", "", -1, resultErr) }()
 	ok, err := o.client.BucketExists(ctx, o.bucket)
 	if err != nil {
 		return fmt.Errorf("check bucket: %w", err)
@@ -82,7 +101,7 @@ func (o objects) check(ctx context.Context) (resultErr error) {
 
 func (o objects) put(ctx context.Context, key string, b []byte, mime string) (resultErr error) {
 	ctx, span := begin(ctx, "s3.put", trace.SpanKindClient)
-	defer func() { recordFailure(span, resultErr); span.End() }()
+	defer func() { o.finishSpan(span, "PutObject", key, len(b), resultErr) }()
 	_, err := o.client.PutObject(ctx, o.bucket, key, bytes.NewReader(b), int64(len(b)), minio.PutObjectOptions{ContentType: mime})
 	if err != nil {
 		return fmt.Errorf("put %s: %w", key, err)
@@ -100,7 +119,7 @@ func readObject(r io.Reader) ([]byte, error) {
 
 func (o objects) get(ctx context.Context, key string) (result []byte, resultErr error) {
 	ctx, span := begin(ctx, "s3.get", trace.SpanKindClient)
-	defer func() { recordFailure(span, resultErr); span.End() }()
+	defer func() { o.finishSpan(span, "GetObject", key, len(result), resultErr) }()
 	f, err := o.client.GetObject(ctx, o.bucket, key, minio.GetObjectOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", key, err)
@@ -115,7 +134,7 @@ func (o objects) get(ctx context.Context, key string) (result []byte, resultErr 
 
 func (o objects) remove(ctx context.Context, key string) (resultErr error) {
 	ctx, span := begin(ctx, "s3.remove", trace.SpanKindClient)
-	defer func() { recordFailure(span, resultErr); span.End() }()
+	defer func() { o.finishSpan(span, "DeleteObject", key, -1, resultErr) }()
 	if err := o.client.RemoveObject(ctx, o.bucket, key, minio.RemoveObjectOptions{}); err != nil {
 		return fmt.Errorf("remove %s: %w", key, err)
 	}
@@ -149,7 +168,7 @@ type Service struct {
 
 func (s *Service) Close() { s.pool.Close() }
 
-func New(ctx context.Context, c Config) (*Service, error) {
+func New(ctx context.Context, c Config, logger *slog.Logger) (*Service, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	cfg, err := pgxpool.ParseConfig(c.Database)
@@ -178,7 +197,7 @@ func New(ctx context.Context, c Config) (*Service, error) {
 			return nil, fmt.Errorf("create bucket: %w", err)
 		}
 	}
-	s := &Service{&app{db: pool, files: files}, pool, c}
+	s := &Service{&app{logger: logger, db: pool, files: files}, pool, c}
 	s.brokerOK = s.probe
 	return s, nil
 }

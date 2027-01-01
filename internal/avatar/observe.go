@@ -5,12 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
+
+	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -28,6 +33,8 @@ import (
 )
 
 var (
+	jobsTotal      = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "avatars_worker_jobs_total", Help: "Worker attempts by outcome."}, []string{"outcome"})
+	jobTime        = prometheus.NewHistogram(prometheus.HistogramOpts{Name: "avatars_worker_duration_seconds", Help: "Time processing a delivery."})
 	requests       = promauto.NewCounterVec(prometheus.CounterOpts{Name: "avatars_http_requests_total", Help: "HTTP responses by route and status."}, []string{"route", "method", "code"})
 	duration       = promauto.NewHistogramVec(prometheus.HistogramOpts{Name: "avatars_http_duration_seconds", Help: "HTTP latency."}, []string{"route"})
 	uploads        = promauto.NewCounterVec(prometheus.CounterOpts{Name: "avatars_uploads_total", Help: "Upload attempts."}, []string{"status"})
@@ -38,24 +45,45 @@ var (
 	drops          = promauto.NewCounter(prometheus.CounterOpts{Name: "avatars_log_drops_total", Help: "Log entries not delivered to Loki."})
 )
 
-type logQueue chan string
+type logQueue struct {
+	mu     sync.Mutex
+	closed bool
+	lines  chan string
+}
 
-func (q logQueue) Write(p []byte) (int, error) {
+func (q *logQueue) close() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.closed = true
+	close(q.lines)
+}
+
+func (q *logQueue) Write(p []byte) (int, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		drops.Inc()
+		return len(p), nil
+	}
 	select {
-	case q <- string(p):
+	case q.lines <- string(p):
 	default:
 		drops.Inc()
 	}
 	return len(p), nil
 }
 
-func (q logQueue) send(ctx context.Context, url, service string) {
+func (q *logQueue) send(ctx context.Context, url, service string) {
 	c := &http.Client{Timeout: 2 * time.Second}
 	for {
 		select {
 		case <-ctx.Done():
+			drops.Add(float64(len(q.lines)))
 			return
-		case line := <-q:
+		case line, ok := <-q.lines:
+			if !ok {
+				return
+			}
 			stream := map[string]any{"stream": map[string]string{"service": service}, "values": [][2]string{{strconv.FormatInt(time.Now().UnixNano(), 10), line}}}
 			b, _ := json.Marshal(map[string]any{"streams": []any{stream}})
 			req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(b))
@@ -77,60 +105,127 @@ func (q logQueue) send(ctx context.Context, url, service string) {
 	}
 }
 
-func Telemetry(ctx context.Context, worker bool) (func(), error) {
+type traceHandler struct{ slog.Handler }
+
+func (h traceHandler) Handle(ctx context.Context, r slog.Record) error {
+	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
+		r.AddAttrs(slog.String("trace_id", sc.TraceID().String()), slog.String("span_id", sc.SpanID().String()))
+	}
+	return h.Handler.Handle(ctx, r)
+}
+func (h traceHandler) WithAttrs(a []slog.Attr) slog.Handler {
+	return traceHandler{h.Handler.WithAttrs(a)}
+}
+func (h traceHandler) WithGroup(g string) slog.Handler { return traceHandler{h.Handler.WithGroup(g)} }
+
+func logOutput(url, service string) (io.Writer, func(context.Context)) {
+	if url == "" {
+		return os.Stdout, func(context.Context) {}
+	}
+	q := &logQueue{lines: make(chan string, 512)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); q.send(ctx, url, service) }()
+	return io.MultiWriter(os.Stdout, q), func(stop context.Context) {
+		defer cancel()
+		q.close()
+		select {
+		case <-done:
+		case <-stop.Done():
+			cancel()
+			<-done
+		}
+	}
+}
+
+func Telemetry(ctx context.Context, worker bool) (*slog.Logger, func(), error) {
 	service := "avatar-api"
 	if worker {
 		service = "avatar-worker"
 	}
-	var out io.Writer = os.Stdout
-	if url := os.Getenv("LOKI_URL"); url != "" {
-		q := make(logQueue, 512)
-		go q.send(ctx, url, service)
-		out = io.MultiWriter(out, q)
-	}
 	var level slog.Level
-	_ = level.UnmarshalText([]byte(os.Getenv("LOG_LEVEL")))
-	slog.SetDefault(slog.New(slog.NewJSONHandler(out, &slog.HandlerOptions{Level: level})).With("service", service))
-	opts := []sdk.TracerProviderOption{sdk.WithResource(resource.NewSchemaless(attribute.String("service.name", service)))}
+	if raw := os.Getenv("LOG_LEVEL"); raw != "" {
+		if err := level.UnmarshalText([]byte(raw)); err != nil {
+			return nil, nil, fmt.Errorf("LOG_LEVEL: %w", err)
+		}
+	}
+	opts := []sdk.TracerProviderOption{
+		sdk.WithSampler(sdk.ParentBased(sdk.TraceIDRatioBased(0.1))),
+		sdk.WithResource(resource.NewSchemaless(attribute.String("service.name", service))),
+	}
 	if os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "" {
 		exp, err := otlptracehttp.New(ctx)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		opts = append(opts, sdk.WithBatcher(exp, sdk.WithBatchTimeout(time.Second)))
 	}
+	out, flush := logOutput(os.Getenv("LOKI_URL"), service)
+	logger := slog.New(traceHandler{slog.NewJSONHandler(out, &slog.HandlerOptions{Level: level})}).With("service", service)
+	oldProvider, oldProp := otel.GetTracerProvider(), otel.GetTextMapPropagator()
 	tp := sdk.NewTracerProvider(opts...)
 	otel.SetTracerProvider(tp)
 	otel.SetTextMapPropagator(propagation.TraceContext{})
-	return func() {
+	return logger, func() {
 		stop, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		_ = tp.Shutdown(stop)
+		flush(stop)
+		traceStop, traceCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer traceCancel()
+		_ = tp.Shutdown(traceStop)
+		otel.SetTracerProvider(oldProvider)
+		otel.SetTextMapPropagator(oldProp)
 	}, nil
 }
 
-func parent(ctx context.Context) string {
-	carrier := propagation.MapCarrier{}
-	propagation.TraceContext{}.Inject(ctx, carrier)
-	return carrier["traceparent"]
+func carrier(ctx context.Context) propagation.MapCarrier {
+	c := propagation.MapCarrier{}
+	otel.GetTextMapPropagator().Inject(ctx, c)
+	return c
 }
 
+// Existing jobs may contain only the original traceparent string.
+func parent(ctx context.Context) string {
+	b, _ := json.Marshal(carrier(ctx))
+	return string(b)
+}
 func resume(ctx context.Context, value string) context.Context {
-	return propagation.TraceContext{}.Extract(ctx, propagation.MapCarrier{"traceparent": value})
+	var c propagation.MapCarrier
+	if json.Unmarshal([]byte(value), &c) != nil {
+		c = propagation.MapCarrier{"traceparent": value}
+	}
+	return otel.GetTextMapPropagator().Extract(ctx, c)
+}
+func messageHeaders(ctx context.Context) amqp.Table {
+	headers := amqp.Table{}
+	for k, v := range carrier(ctx) {
+		headers[k] = v
+	}
+	return headers
+}
+func messageContext(ctx context.Context, headers amqp.Table) context.Context {
+	c := propagation.MapCarrier{}
+	prop := otel.GetTextMapPropagator()
+	for _, k := range prop.Fields() {
+		if v, ok := headers[k].(string); ok {
+			c[k] = v
+		}
+	}
+	return prop.Extract(ctx, c)
 }
 
 func begin(ctx context.Context, name string, kind trace.SpanKind) (context.Context, trace.Span) {
 	return otel.Tracer("gophprofile").Start(ctx, name, trace.WithSpanKind(kind))
 }
 
-func observe(next http.Handler) http.Handler {
+func (a *app) observe(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/metrics" {
 			next.ServeHTTP(w, r)
 			return
 		}
 		start := time.Now()
-		ctx, span := begin(resume(r.Context(), r.Header.Get("traceparent")), "HTTP", trace.SpanKindServer)
+		ctx, span := begin(otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header)), "HTTP", trace.SpanKindServer)
 		defer span.End()
 		traceID := span.SpanContext().TraceID().String()
 		w.Header().Set("X-Trace-ID", traceID)
@@ -159,8 +254,6 @@ func observe(next http.Handler) http.Handler {
 		if code >= 500 {
 			level = slog.LevelError
 			span.SetStatus(codes.Error, http.StatusText(code))
-		} else if code >= 400 {
-			level = slog.LevelWarn
 		}
 		if method == "POST" && route == "/api/v1/avatars" {
 			status := "success"
@@ -170,37 +263,47 @@ func observe(next http.Handler) http.Handler {
 			uploads.WithLabelValues(status).Inc()
 			uploadDuration.WithLabelValues(status).Observe(elapsed.Seconds())
 		}
-		slog.Log(ctx, level, "request", "trace_id", traceID, "route", route, "status", code, "duration_ms", elapsed.Milliseconds())
+		a.logger.Log(ctx, level, "request", "route", route, "status", code, "duration_ms", elapsed.Milliseconds())
 	})
 }
 
 // Do not export SQL parameters or raw statements.
 type sqlTracer struct{}
 
-func (sqlTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
-	ctx, _ = begin(ctx, "postgresql query", trace.SpanKindClient)
+func (sqlTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	// Only trace work attached to a request or job, never idle polling.
+	if !trace.SpanContextFromContext(ctx).IsValid() {
+		return ctx
+	}
+	op, _, _ := strings.Cut(strings.TrimSpace(data.SQL), " ")
+	op = strings.ToUpper(op)
+	switch op {
+	case "SELECT", "UPDATE", "INSERT", "DELETE":
+	default:
+		op = "QUERY"
+	}
+	ctx, span := begin(ctx, "postgresql "+op, trace.SpanKindClient)
+	span.SetAttributes(attribute.String("db.system.name", "postgresql"), attribute.String("db.operation.name", op))
 	return ctx
 }
 
 func (sqlTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
 	span := trace.SpanFromContext(ctx)
-	recordFailure(span, data.Err)
+	if !span.SpanContext().IsValid() {
+		return
+	}
+	span.SetAttributes(attribute.Int64("db.response.returned_rows", data.CommandTag.RowsAffected()))
+	if data.Err != nil && !errors.Is(data.Err, context.Canceled) && !errors.Is(data.Err, pgx.ErrNoRows) {
+		span.SetStatus(codes.Error, "database operation failed")
+	}
 	span.End()
 }
 
 // Cancellations and empty query results are expected control flow.
 func recordFailure(span trace.Span, err error) {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, pgx.ErrNoRows) {
+	if err == nil || rejected(err) || errors.Is(err, context.Canceled) || errors.Is(err, pgx.ErrNoRows) {
 		return
 	}
 	span.RecordError(err)
 	span.SetStatus(codes.Error, "operation failed")
-}
-
-func traceLogger(ctx context.Context) *slog.Logger {
-	sc := trace.SpanContextFromContext(ctx)
-	if !sc.IsValid() {
-		return slog.Default()
-	}
-	return slog.With("trace_id", sc.TraceID().String(), "span_id", sc.SpanID().String())
 }

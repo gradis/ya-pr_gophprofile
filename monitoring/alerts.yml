@@ -6,10 +6,22 @@ groups:
         for: 5m
         labels: {severity: warning}
       - alert: HighResponseTime
-        expr: histogram_quantile(0.95, sum by (le) (rate(avatars_http_duration_seconds_bucket[5m]))) > 5
+        expr: histogram_quantile(0.95, sum by (le, route) (rate(avatars_http_duration_seconds_bucket[5m]))) > 5
         for: 2m
         labels: {severity: critical}
       - alert: APIUnavailable
         expr: up{job="avatars"} == 0
         for: 1m
         labels: {severity: critical}
+      - alert: WorkerUnavailable
+        expr: up{job="avatar-worker"} == 0
+        for: 1m
+        labels: {severity: critical}
+      - alert: WorkerFailures
+        expr: sum(increase(avatars_worker_jobs_total{job="avatar-worker",outcome=~"retry|failed|error"}[5m])) > 0
+        for: 30s
+        labels: {severity: warning}
+      - alert: QueueBacklog
+        expr: avatars_queue_depth{job="avatars"} > 100
+        for: 2m
+        labels: {severity: warning}

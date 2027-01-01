@@ -2,6 +2,7 @@ package avatar
 
 import (
 	"context"
+	"log/slog"
 	"reflect"
 	"testing"
 
@@ -66,5 +67,5 @@ func (d *stubDB) Exec(_ context.Context, _ string, args ...any) (pgconn.CommandT
 func setup(t *testing.T) (*app, *stubDB) {
 	t.Helper()
 	m := &stubDB{}
-	return &app{m, mem{}, func(context.Context) error { return nil }}, m
+	return &app{slog.New(slog.DiscardHandler), m, mem{}, func(context.Context) error { return nil }}, m
 }
