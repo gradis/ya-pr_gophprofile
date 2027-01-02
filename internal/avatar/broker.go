@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"time"
@@ -148,7 +149,6 @@ func (s *Service) publish(ctx context.Context, ch *amqp.Channel) error {
 	}
 	ticker := time.NewTicker(400 * time.Millisecond)
 	defer ticker.Stop()
-	var collected time.Time
 	closed := ch.NotifyClose(make(chan *amqp.Error, 1))
 	for {
 		select {
@@ -160,12 +160,6 @@ func (s *Service) publish(ctx context.Context, ch *amqp.Channel) error {
 			}
 			return errors.New("publisher closed")
 		case <-ticker.C:
-			if time.Since(collected) > 5*time.Second {
-				collected = time.Now()
-				if q, err := ch.QueueDeclarePassive(queue, true, false, false, false, nil); err == nil {
-					depth.Set(float64(q.Messages))
-				}
-			}
 			if err := s.dispatchBatch(ctx, channelPublisher{ch}); err != nil {
 				return err
 			}
@@ -196,8 +190,61 @@ func (a *app) dispatchBatch(ctx context.Context, p publisher) error {
 func (s *Service) Server(ctx context.Context) error {
 	group, life := errgroup.WithContext(ctx)
 	group.Go(func() error { return s.collectDB(life) })
+	group.Go(func() error { return s.collectQueue(life) })
 	group.Go(func() error { return s.serve(life, s.cfg.Addr, s.routes(), s.publish) })
 	return group.Wait()
+}
+
+func (s *Service) collectQueue(ctx context.Context) error {
+	for ctx.Err() == nil {
+		err := s.watchQueue(ctx, queue)
+		if ctx.Err() != nil {
+			break
+		}
+		// A failed probe means unknown depth, not an empty queue.
+		depth.Set(math.NaN())
+		s.logger.WarnContext(ctx, "queue depth unavailable", "error", err)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return nil
+}
+
+// Passive inspection can close its channel on 403/404. Keep a dedicated
+// connection and never declare or bind topology on behalf of monitoring.
+func (s *Service) watchQueue(ctx context.Context, name string) error {
+	c, err := s.dial(ctx)
+	if err != nil {
+		return err
+	}
+	closeConn := func() { _ = c.CloseDeadline(time.Now().Add(time.Second)) }
+	stop := context.AfterFunc(ctx, closeConn)
+	defer func() {
+		if stop() {
+			closeConn()
+		}
+	}()
+	ch, err := c.Channel()
+	if err != nil {
+		return err
+	}
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		q, err := ch.QueueDeclarePassive(name, true, false, false, false, nil)
+		if err != nil {
+			return err
+		}
+		depth.Set(float64(q.Messages))
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
 }
 
 func (s *Service) collectDB(ctx context.Context) error {

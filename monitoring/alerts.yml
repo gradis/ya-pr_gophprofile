@@ -18,7 +18,7 @@ groups:
         for: 1m
         labels: {severity: critical}
       - alert: WorkerFailures
-        expr: sum(increase(avatars_worker_jobs_total{job="avatar-worker",outcome=~"retry|failed|error"}[5m])) > 0
+        expr: sum(increase(avatars_worker_jobs_total{job="avatar-worker",outcome=~"failed|error"}[5m])) > 0
         for: 30s
         labels: {severity: warning}
       - alert: QueueBacklog

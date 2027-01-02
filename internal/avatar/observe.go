@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -20,6 +21,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"go.opentelemetry.io/otel"
@@ -294,6 +296,21 @@ func (sqlTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQ
 	}
 	span.SetAttributes(attribute.Int64("db.response.returned_rows", data.CommandTag.RowsAffected()))
 	if data.Err != nil && !errors.Is(data.Err, context.Canceled) && !errors.Is(data.Err, pgx.ErrNoRows) {
+		// Error messages can include SQL, parameters or conflicting values.
+		kind := "database"
+		var pgErr *pgconn.PgError
+		var connErr *pgconn.ConnectError
+		var netErr net.Error
+		switch {
+		case errors.As(data.Err, &pgErr):
+			kind = pgErr.SQLState()
+			span.SetAttributes(attribute.String("db.response.status_code", kind))
+		case errors.Is(data.Err, context.DeadlineExceeded), pgconn.Timeout(data.Err):
+			kind = "timeout"
+		case errors.As(data.Err, &connErr), errors.As(data.Err, &netErr), errors.Is(data.Err, io.EOF):
+			kind = "connection"
+		}
+		span.SetAttributes(attribute.String("error.type", kind))
 		span.SetStatus(codes.Error, "database operation failed")
 	}
 	span.End()

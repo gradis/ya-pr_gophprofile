@@ -18,8 +18,13 @@ jobs:
       - run: go test -race -count=1 -coverprofile=tests.out ./...
       - run: go tool cover -func=tests.out | tail -1 | awk '{print; if ($3+0 <= 50) exit 1}'
       - run: sh scripts/test-alerts.sh
-      - run: docker compose -f compose.yaml -f compose.monitor.yaml up -d --build
+      - run: docker compose -f compose.yaml -f compose.monitor.yaml -f compose.test.yaml up -d --build
+      - name: Check that a missing queue cannot interrupt publishing
+        run: |
+          addr=$(docker compose -f compose.yaml -f compose.monitor.yaml -f compose.test.yaml port rabbit 5672)
+          export TEST_AMQP_URL="amqp://avatars:$(sed -n 's/^MQ_PASS=//p' .env)@$addr/"
+          go test -race -count=1 -run '^TestQueueProbeIsolation$' ./internal/avatar
       - run: curl -fsS --retry 30 --retry-all-errors --retry-delay 2 http://127.0.0.1:13100/ready
       - run: python3 scripts/observe.py
       - if: failure()
-        run: docker compose -f compose.yaml -f compose.monitor.yaml logs --tail=40
+        run: docker compose -f compose.yaml -f compose.monitor.yaml -f compose.test.yaml logs --tail=40
