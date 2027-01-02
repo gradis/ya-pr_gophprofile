@@ -1,0 +1,110 @@
+rule_files: [alerts.yml]
+evaluation_interval: 15s
+tests:
+  - name: sustained failures and slow requests
+    interval: 15s
+    input_series:
+      - series: 'avatars_http_requests_total{code="503"}'
+        values: '0+2x28'
+      - series: 'avatars_http_requests_total{code="200"}'
+        values: '0+8x28'
+      - series: 'avatars_http_duration_seconds_bucket{le="5"}'
+        values: '0+8x28'
+      - series: 'avatars_http_duration_seconds_bucket{le="10"}'
+        values: '0+10x28'
+      - series: 'avatars_http_duration_seconds_bucket{le="+Inf"}'
+        values: '0+10x28'
+    alert_rule_test:
+      - {alertname: HighErrorRate, eval_time: 5m, exp_alerts: []}
+      - alertname: HighErrorRate
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels: {severity: warning}
+      - {alertname: HighResponseTime, eval_time: 2m, exp_alerts: []}
+      - alertname: HighResponseTime
+        eval_time: 3m
+        exp_alerts:
+          - exp_labels: {severity: critical}
+  - name: healthy traffic
+    interval: 15s
+    input_series:
+      - series: 'avatars_http_requests_total{code="503"}'
+        values: '0+1x28'
+      - series: 'avatars_http_requests_total{code="200"}'
+        values: '0+19x28'
+      - series: 'avatars_http_duration_seconds_bucket{le="5"}'
+        values: '0+20x28'
+      - series: 'avatars_http_duration_seconds_bucket{le="+Inf"}'
+        values: '0+20x28'
+    alert_rule_test:
+      - {alertname: HighErrorRate, eval_time: 6m, exp_alerts: []}
+      - {alertname: HighResponseTime, eval_time: 6m, exp_alerts: []}
+  - name: outage and recovery
+    interval: 15s
+    input_series:
+      - series: 'up{job="avatars",instance="server:8080"}'
+        values: '1 0 0 0 0 0 1'
+    alert_rule_test:
+      - {alertname: APIUnavailable, eval_time: 1m, exp_alerts: []}
+      - alertname: APIUnavailable
+        eval_time: 1m15s
+        exp_alerts:
+          - exp_labels: {job: avatars, instance: 'server:8080', severity: critical}
+      - {alertname: APIUnavailable, eval_time: 1m30s, exp_alerts: []}
+  - name: slow upload despite frequent health checks
+    interval: 15s
+    input_series:
+      - series: 'avatars_http_duration_seconds_bucket{route="/health",le="1"}'
+        values: '0+1000x16'
+      - series: 'avatars_http_duration_seconds_bucket{route="/health",le="+Inf"}'
+        values: '0+1000x16'
+      - series: 'avatars_http_duration_seconds_bucket{route="/api/v1/avatars",le="5"}'
+        values: '0+1x16'
+      - series: 'avatars_http_duration_seconds_bucket{route="/api/v1/avatars",le="10"}'
+        values: '0+2x16'
+      - series: 'avatars_http_duration_seconds_bucket{route="/api/v1/avatars",le="+Inf"}'
+        values: '0+2x16'
+    alert_rule_test:
+      - alertname: HighResponseTime
+        eval_time: 3m
+        exp_alerts:
+          - exp_labels: {severity: critical, route: /api/v1/avatars}
+  - name: ignore rejections and a single retry, detect final failures
+    interval: 15s
+    input_series:
+      - series: 'avatars_worker_jobs_total{job="avatar-worker",outcome="rejected"}'
+        values: '0+10x32'
+      - series: 'avatars_worker_jobs_total{job="avatar-worker",outcome="retry"}'
+        values: '0 0 0 0 1+0x28'
+      - series: 'avatars_worker_jobs_total{job="avatar-worker",outcome="failed"}'
+        values: '0+0x7 1+0x24'
+      - series: 'avatars_queue_depth{job="avatars"}'
+        values: '101+0x12 0'
+      - series: 'up{job="avatar-worker"}'
+        values: '0+0x5 1'
+    alert_rule_test:
+      - {alertname: WorkerFailures, eval_time: 1m45s, exp_alerts: []}
+      - alertname: WorkerFailures
+        eval_time: 2m30s
+        exp_alerts:
+          - exp_labels: {severity: warning}
+      - {alertname: WorkerFailures, eval_time: 7m, exp_alerts: []}
+      - alertname: QueueBacklog
+        eval_time: 2m
+        exp_alerts:
+          - exp_labels: {job: avatars, severity: warning}
+      - alertname: WorkerUnavailable
+        eval_time: 1m
+        exp_alerts:
+          - exp_labels: {job: avatar-worker, severity: critical}
+      - {alertname: WorkerUnavailable, eval_time: 1m30s, exp_alerts: []}
+  - name: processing error without retries
+    interval: 15s
+    input_series:
+      - series: 'avatars_worker_jobs_total{job="avatar-worker",outcome="error"}'
+        values: '0 1+0x4'
+    alert_rule_test:
+      - alertname: WorkerFailures
+        eval_time: 45s
+        exp_alerts:
+          - exp_labels: {severity: warning}

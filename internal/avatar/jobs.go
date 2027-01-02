@@ -6,12 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"log/slog"
+
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	amqp "github.com/rabbitmq/amqp091-go"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Nine exponential waits (2 through 512 seconds) span just over 17 minutes.
@@ -52,17 +53,20 @@ func (p channelPublisher) publish(ctx context.Context, msg amqp.Publishing) erro
 func (a *app) dispatch(ctx context.Context, p publisher) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	var id string
+	var id, tp string
 	var state status
 	token := uuid.NewString()
 	err := a.db.QueryRow(ctx, `UPDATE avatars SET token=$1,working_until=NULL,retry_at=now()+interval '30 seconds'
  WHERE id=(SELECT id FROM avatars WHERE status IN ('processing','deleting') AND retry_at<=now()
- ORDER BY retry_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id::text,status`, token).Scan(&id, &state)
+ ORDER BY retry_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id::text,status,trace_parent`, token).Scan(&id, &state, &tp)
 	if err != nil {
 		return fmt.Errorf("reserve job: %w", err)
 	}
-	msg := amqp.Publishing{MessageId: token, Type: string(state), Body: []byte(id), DeliveryMode: amqp.Persistent}
+	ctx, span := begin(resume(ctx, tp), "avatars publish", trace.SpanKindProducer)
+	defer span.End()
+	msg := amqp.Publishing{Headers: messageHeaders(ctx), MessageId: token, Type: string(state), Body: []byte(id), DeliveryMode: amqp.Persistent}
 	if err = p.publish(ctx, msg); err != nil {
+		recordFailure(span, err)
 		return fmt.Errorf("%w %s: %w", errPublish, id, err)
 	}
 	// A fast worker may have claimed or even completed this job already.
@@ -73,7 +77,18 @@ func (a *app) dispatch(ctx context.Context, p publisher) error {
 	return nil
 }
 
-func (a *app) process(ctx context.Context, id, token string) error {
+func rejected(err error) bool { return errors.Is(err, errInvalidImage) || errors.Is(err, errOversize) }
+
+func (a *app) process(ctx context.Context, id, token string) (resultErr error) {
+	start := time.Now()
+	outcome := "duplicate"
+	defer func() {
+		if resultErr != nil {
+			outcome = "error"
+		}
+		jobsTotal.WithLabelValues(outcome).Inc()
+		jobTime.Observe(time.Since(start).Seconds())
+	}()
 	var state status
 	var attempts int
 	err := a.db.QueryRow(ctx, `UPDATE avatars SET working_until=now()+interval '45 seconds',retry_at=now()+interval '45 seconds'
@@ -88,13 +103,22 @@ func (a *app) process(ctx context.Context, id, token string) error {
 	work, cancel := context.WithTimeout(ctx, 30*time.Second)
 	next, workErr := a.transform(work, id, state)
 	cancel()
+	outcome = string(next)
 	if workErr != nil {
 		attempts++
-		next = state
-		if errors.Is(workErr, errInvalidImage) || errors.Is(workErr, errOversize) || attempts >= maxAttempts {
+		if rejected(workErr) {
 			next = failed
+			outcome = "rejected"
+			a.logger.InfoContext(ctx, "job rejected", "id", id, "status", outcome, "reason", workErr.Error())
+		} else {
+			next = state
+			outcome = "retry"
+			if attempts >= maxAttempts {
+				next = failed
+				outcome = "failed"
+			}
+			a.logger.ErrorContext(ctx, "job failed", "id", id, "attempt", attempts, "status", outcome, "error", workErr)
 		}
-		slog.Error("job failed", "id", id, "attempt", attempts, "status", next, "error", workErr)
 	}
 	// DELETE invalidates the token. Never restore a deleted avatar.
 	tag, err := a.db.Exec(ctx, `UPDATE avatars SET status=$3,attempts=$4,token=NULL,working_until=NULL,updated_at=now(),
@@ -102,6 +126,9 @@ func (a *app) process(ctx context.Context, id, token string) error {
  WHERE id=$1 AND token=$2 AND status=$5`, id, token, next, attempts, state)
 	if err != nil {
 		return fmt.Errorf("finish %s: %w", id, err)
+	}
+	if tag.RowsAffected() == 0 {
+		outcome = "superseded"
 	}
 	if tag.RowsAffected() == 0 && state == processing {
 		_, err = a.db.Exec(ctx, "UPDATE avatars SET retry_at=now(),working_until=NULL WHERE id=$1 AND status='deleting' AND token IS NULL", id)
@@ -112,7 +139,9 @@ func (a *app) process(ctx context.Context, id, token string) error {
 	return nil
 }
 
-func (a *app) transform(ctx context.Context, id string, state status) (status, error) {
+func (a *app) transform(ctx context.Context, id string, state status) (outcome status, resultErr error) {
+	ctx, span := begin(ctx, "avatars transform", trace.SpanKindInternal)
+	defer func() { recordFailure(span, resultErr); span.End() }()
 	if state == deleting {
 		keys := []string{id}
 		for _, size := range sizes {

@@ -28,3 +28,4 @@
 
 # Compiled binary
 /app
+__pycache__/

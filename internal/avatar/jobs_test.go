@@ -36,7 +36,7 @@ func TestDispatch(t *testing.T) {
 				}
 				return
 			}
-			m.row = []any{id, processing}
+			m.row = []any{id, processing, ""}
 			if name == "rejected" {
 				p.err = errors.New("rejected")
 			}

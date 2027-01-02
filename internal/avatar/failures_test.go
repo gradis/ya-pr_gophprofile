@@ -14,11 +14,10 @@ import (
 
 func TestCanceledRequest(t *testing.T) {
 	var logs bytes.Buffer
-	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-	defer slog.SetDefault(old)
+	a, _ := setup(t)
+	a.logger = slog.New(slog.NewTextHandler(&logs, nil))
 	w := httptest.NewRecorder()
-	problem(w, "read avatar", fmt.Errorf("database: %w", context.Canceled))
+	a.problem(t.Context(), w, "read avatar", fmt.Errorf("database: %w", context.Canceled))
 	if w.Code != http.StatusRequestTimeout || logs.Len() != 0 {
 		t.Fatalf("status=%d logs=%s", w.Code, logs.String())
 	}
@@ -29,11 +28,12 @@ type slowClose struct{ called bool }
 func (c *slowClose) CloseDeadline(time.Time) error { c.called = true; return context.DeadlineExceeded }
 
 func TestProbeBroker(t *testing.T) {
+	a, _ := setup(t)
 	c := &slowClose{}
-	if err := probeBroker(c, nil); err != nil || !c.called {
+	if err := a.probeBroker(t.Context(), c, nil); err != nil || !c.called {
 		t.Fatalf("probe failed after handshake: %v", err)
 	}
-	if err := probeBroker(nil, context.DeadlineExceeded); !errors.Is(err, context.DeadlineExceeded) {
+	if err := a.probeBroker(t.Context(), nil, context.DeadlineExceeded); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("dial error lost: %v", err)
 	}
 }
@@ -46,7 +46,7 @@ func TestDispatchSession(t *testing.T) {
 		t.Fatalf("reserve: %v calls=%d", err, p.calls)
 	}
 	db.err = nil
-	db.row = []any{id, processing}
+	db.row = []any{id, processing, ""}
 	db.execErr = errors.New("mark queued failed")
 	if err := a.dispatchBatch(t.Context(), p); err != nil || p.calls != 1 {
 		t.Fatalf("mark queued: %v calls=%d", err, p.calls)
